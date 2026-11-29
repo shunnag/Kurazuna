@@ -115,3 +115,54 @@ func rejectedMutationInterruptsTheDiskBeforeFurtherIO(_ flush: Bool, _ status: U
     await disk.close()
     #expect(await session.state == .closed)
 }
+
+@Test(arguments: [false, true])
+func conditional4KnMetadataRequiresItsInspectedEpochAndFencesARefusal(_ supported: Bool)
+    async throws
+{
+    var responses = try loginFixtures(normal: true)
+    let sense = Data([0x72, 0x0e, 0x1d, 0, 0, 0, 0, 0])
+    if supported { responses.append(try failedDiskCommand(status: 2, sense: sense)) }
+    responses.append(
+        try fixture(
+            opcode: 0x26, flags: 0x80, tag: supported ? 3 : 2,
+            stat: supported ? 3 : 2, exp: supported ? 2 : 1))
+    let transport = ScriptedTransport(responses)
+    let session = try ISCSISession(transport: transport, configuration: configuration(normal: true))
+    var bytes = [UInt8](repeating: 0, count: 8)
+    bytes.put(UInt32(7), at: 0)
+    bytes.put(UInt32(4096), at: 4)
+    let disk = try RemoteDisk(
+        session: session, lun: LogicalUnit(0), capacity: DiskCapacity(readCapacity10: Data(bytes)),
+        readOnly: false, maximumCompareAndWriteBlocks: supported ? 1 : 0)
+    let content = Data(repeating: 0x33, count: 4096)
+    try await session.login()
+    let before = await transport.writes.count
+    if supported {
+        await #expect(throws: POSIXError(.ESTALE)) {
+            try await disk.compareAndWriteBlock(
+                lba: 1, expected: content, replacement: content, inEpoch: 1)
+        }
+        await #expect(throws: POSIXError(.EINVAL)) {
+            try await disk.compareAndWriteBlock(
+                lba: 8, expected: content, replacement: content, inEpoch: 0)
+        }
+        #expect(await transport.writes.count == before)
+        await #expect(throws: ProtocolError.scsiFailure(status: 2, sense: sense)) {
+            try await disk.compareAndWriteBlock(
+                lba: 1, expected: content, replacement: content, inEpoch: 0)
+        }
+        #expect(await disk.connectionState() == .interrupted)
+        await #expect(throws: (any Error).self) { try await disk.write(offset: 0, data: content) }
+        let commands = await transport.writes.map { Array($0) }.filter { $0[0] & 0x3f == 1 }
+        #expect(commands.map { $0[32] } == [0x89])
+    } else {
+        await #expect(throws: POSIXError(.ENOTSUP)) {
+            try await disk.compareAndWriteBlock(
+                lba: 1, expected: content, replacement: content, inEpoch: 0)
+        }
+        #expect(await transport.writes.count == before)
+        #expect(await disk.connectionState() == .connected)
+    }
+    await disk.close()
+}

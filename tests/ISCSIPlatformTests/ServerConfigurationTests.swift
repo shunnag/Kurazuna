@@ -191,6 +191,19 @@ func selectedEndpointCredentialsAreRecordedBeforeCopyAndRetainedOnlyWhileMounted
         try await configuration.prepareConnectionIdentity(for: server, portal: selected))
     let destination = identity.context(profileID: server.id, portal: selected, use: .connection)
     #expect(identity.credentialID != source.credentialID)
+    let initiator = try storage.load().identity
+    let target = "iqn.2026-10.test:storage"
+    let lun = try LogicalUnit(3)
+    let descriptor = try server.connectionDescriptor(
+        initiator: initiator, address: TargetAddress(portal: selected, portalGroupTag: 17),
+        targetName: target, lun: lun, readOnly: true, authentication: identity, bindSettings: true)
+    #expect(descriptor.portal == selected && descriptor.portalGroupTag == 17)
+    #expect(descriptor.readOnly && descriptor.lun == lun)
+    #expect(descriptor.isid == initiator.isid(targetName: target, lun: lun))
+    #expect(descriptor.credentialID == destination.credentialID)
+    #expect(descriptor.chapUsername == source.username)
+    #expect(descriptor.targetCHAPUsername == source.targetUsername)
+    #expect(try descriptor.settingsBinding == server.connectionSettingsBinding)
     #expect(storage.saveCount == 1)
     #expect(try storage.load().servers == [server])
     #expect(try storage.load().pendingCredentialRemovals == [destination])

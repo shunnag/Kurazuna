@@ -306,6 +306,31 @@ final class MutationEvidenceJournal: Sendable {
         }
     }
 
+    /// A pinned write withdrawn because its connection epoch ended before any of it was
+    /// acknowledged: no WRITE of it was sent, the target reported the one sent as not executed
+    /// (a unit attention), or the one sent lost its answer with the connection and the next
+    /// session's ordering barrier found it finished or ended before that epoch began. The
+    /// caller sends it again in the new epoch. It leaves no intent and no doubt about outcomes,
+    /// as if never begun.
+    func withdrawWrite(_ sequence: UInt64?) {
+        state.withLock { value in
+            guard value.evidence.incident == nil else { return }
+            guard let sequence, value.evidence.pendingWrite == sequence,
+                value.evidence.nextWriteSequence == sequence + 1
+            else {
+                value.evidence.coverageComplete = false
+                value.evidence.outcomesCertain = false
+                return
+            }
+            value.evidence.pendingWrite = nil
+            value.evidence.nextWriteSequence = sequence
+            if let index = value.evidence.intents.firstIndex(where: { $0.sequence == sequence }) {
+                value.retainedBytes -= value.evidence.intents[index].payload.count
+                value.evidence.intents.remove(at: index)
+            }
+        }
+    }
+
     func beginSynchronization() {
         state.withLock { value in
             if value.evidence.incident == nil {

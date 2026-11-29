@@ -87,11 +87,35 @@ extension CredentialStore {
 
 public actor KeychainCredentialStore: CredentialStore {
     private let accessGroup: String?
-    private let identity: ApplicationIdentity
+    private let service: String
 
     public init(accessGroup: String?, identity: ApplicationIdentity = .current) {
-        self.accessGroup = accessGroup
-        self.identity = identity
+        self.accessGroup = accessGroup.flatMap { identity.permitsKeychainGroup($0) ? $0 : nil }
+        self.service = identity.credentialService
+    }
+
+    /// A separately signed host may keep credentials in its own app-ID group.
+    /// The shared FSKit store continues to require its edition-specific sharing entitlement.
+    public static func privateForCurrentApp() throws -> KeychainCredentialStore {
+        guard let task = SecTaskCreateFromSelf(nil) else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(errSecMissingEntitlement))
+        }
+        return try KeychainCredentialStore(
+            appIdentifier: SecTaskCopyValueForEntitlement(
+                task, "com.apple.application-identifier" as CFString, nil) as? String,
+            team: SecTaskCopyValueForEntitlement(
+                task, "com.apple.developer.team-identifier" as CFString, nil) as? String,
+            bundleIdentifier: Bundle.main.bundleIdentifier)
+    }
+
+    init(appIdentifier: String?, team: String?, bundleIdentifier: String?) throws {
+        guard let team, !team.isEmpty, let bundleIdentifier, !bundleIdentifier.isEmpty,
+            let appIdentifier, appIdentifier == team + "." + bundleIdentifier
+        else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(errSecMissingEntitlement))
+        }
+        accessGroup = appIdentifier
+        service = bundleIdentifier + ".chap"
     }
 
     public static func sharedForCurrentBundle() -> KeychainCredentialStore {
@@ -191,20 +215,13 @@ public actor KeychainCredentialStore: CredentialStore {
         guard status == errSecSuccess || status == errSecItemNotFound else { throw error(status) }
     }
 
-    private func query(for context: CredentialContext) throws -> [String: Any] {
-        try Self.query(for: context, accessGroup: accessGroup, identity: identity)
-    }
-
-    static func query(
-        for context: CredentialContext, accessGroup: String?, identity: ApplicationIdentity
-    ) throws -> [String: Any] {
-        guard let accessGroup, identity.permitsKeychainGroup(accessGroup)
-        else {
+    nonisolated func query(for context: CredentialContext) throws -> [String: Any] {
+        guard let accessGroup else {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(errSecMissingEntitlement))
         }
         return [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: identity.credentialService,
+            kSecAttrService as String: service,
             kSecAttrAccount as String: context.account,
             kSecAttrAccessGroup as String: accessGroup,
             kSecUseDataProtectionKeychain as String: true,

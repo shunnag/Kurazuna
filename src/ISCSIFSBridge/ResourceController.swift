@@ -81,7 +81,9 @@ public actor ResourceController {
         let descriptor: ConnectionDescriptor
         let volume: LUNImageVolume
     }
-    private let opener: Opener
+    typealias Mount = (descriptor: ConnectionDescriptor, offer: MountImageWriteOffer?)
+    typealias MountOpener = @Sendable (Mount, Bool) async throws -> LUNImageVolume
+    private let opener: MountOpener
     private let mountTiming: MountCompletionTiming
     private let abandonment: BlockLoadAbandonment?
     private let mounts: ProcessMountRegistry
@@ -99,17 +101,25 @@ public actor ResourceController {
 
     /// Without `abandonment`: production file systems pass `.system` explicitly.
     public init(opener: @escaping Opener) {
-        self.opener = opener
-        mountTiming = .system
-        abandonment = nil
-        mounts = .shared
+        self.init(opener: opener, mountTiming: .system)
     }
 
     init(
         opener: @escaping Opener, mountTiming: MountCompletionTiming,
         abandonment: BlockLoadAbandonment? = nil, mounts: ProcessMountRegistry = .shared
     ) {
-        self.opener = opener
+        self.init(
+            mountOpener: { mount, readOnly in
+                guard mount.offer == nil else { throw POSIXError(.EACCES) }
+                return try await opener(mount.descriptor, readOnly)
+            }, mountTiming: mountTiming, abandonment: abandonment, mounts: mounts)
+    }
+
+    init(
+        mountOpener: @escaping MountOpener, mountTiming: MountCompletionTiming,
+        abandonment: BlockLoadAbandonment?, mounts: ProcessMountRegistry = .shared
+    ) {
+        opener = mountOpener
         self.mountTiming = mountTiming
         self.abandonment = abandonment
         self.mounts = mounts
@@ -129,7 +139,7 @@ public actor ResourceController {
         } else {
             mountedURL = try descriptor.resourceURL
         }
-        return try await load(resourceURL: mountedURL, readOnly: readOnly) { descriptor }
+        return try await load(resourceURL: mountedURL, readOnly: readOnly) { (descriptor, nil) }
     }
 
     /// Reserve the generation before resolving user-scoped metadata. Unload and cancellation
@@ -142,7 +152,7 @@ public actor ResourceController {
         check: (@Sendable () throws -> Void)? = nil,
         withdrawn: (@Sendable () async -> Bool)? = nil,
         onLoaded: (@Sendable () -> Void)? = nil,
-        resolve: @escaping @Sendable () async throws -> ConnectionDescriptor
+        resolve: @escaping @Sendable () async throws -> Mount
     ) async throws -> LUNImageVolume {
         guard generation == nil else { throw ProtocolError.busy }
         if let blockMount {
@@ -159,14 +169,15 @@ public actor ResourceController {
         let generation = UUID()
         let opener = self.opener
         let task = Task {
-            let descriptor = try await resolve()
+            let mount = try await resolve()
+            let descriptor = mount.descriptor
             try Task.checkCancellation()
             guard self.generation == generation, !self.unloading else {
                 throw CancellationError()
             }
             guard descriptor.acceptsResourceURL(resourceURL) else { throw POSIXError(.EINVAL) }
             self.descriptor = descriptor
-            let volume = try await opener(descriptor, readOnly || descriptor.readOnly)
+            let volume = try await opener(mount, readOnly || descriptor.readOnly)
             return LoadedVolume(descriptor: descriptor, volume: volume)
         }
         self.resourceURL = resourceURL

@@ -172,8 +172,10 @@ def main():
     base = Path("/var/tmp") / name
     staging = Path("/tmp") / name
     assert staging.is_dir() and not staging.is_symlink()
+    setups = ("setup", "setup-sparse", "setup-filesystem", "setup-geometry", "setup-fault-4kn", "setup-high-4kn",
+              "setup-fault-512", "setup-payload-4kn", "setup-payload-large-512")
     if not base.exists():
-        assert action in ("setup", "setup-sparse", "setup-filesystem", "setup-geometry")
+        assert action in setups
         base.mkdir(mode=0o700)
         (base / "owner").write_text(name + "\n")
     assert not base.is_symlink() and base.stat().st_uid == 0
@@ -183,6 +185,9 @@ def main():
     target_name = "iqn.2026-10.dev.soba:lio-" + nonce
     store_name = "fixture_" + nonce.replace("-", "")
     image = base / (nonce + ".img")
+    if action == "setup-high-4kn" or (base / "high-fs").exists():
+        assert action in ("setup-high-4kn", "remove"), "Use the bounded extent verifier for this sparse image"
+        image = base / "high-fs" / image.name
 
     sparse_state = base / "sparse.json"
     filesystem_state = base / "large-filesystem.json"
@@ -194,7 +199,13 @@ def main():
     saved = base / "saveconfig.json"
     autorestore = Path("/etc/rtslib-fb-target/saveconfig.json")
     swapped = base / (nonce + "-swapped.img")
-    if action in ("setup", "setup-sparse", "setup-filesystem", "setup-geometry"):
+    if action in setups:
+        fault = options.pop() if action in ("setup-fault-4kn", "setup-fault-512", "setup-payload-4kn",
+                                            "setup-payload-large-512") else None
+        mounted_fault = False
+        if fault is not None:
+            import storage_fault
+            mounted_fault = fault in storage_fault.MOUNTED_OPERATIONS
         digest, chap, block_size, expected_hash = options
         assert digest in ("CRC32C", "None") and chap in ("yes", "no", "mutual", "mutual-stdin")
         assert chap != "mutual-stdin" or action == "setup"
@@ -205,7 +216,21 @@ def main():
         assert not state.exists() and not image.exists()
         assert not filesystem_state.exists() and not stable.exists() and not original.exists()
         assert not list(root.targets) and not list(root.storage_objects)
-        if action == "setup-sparse":
+        if block_size == "4096":
+            # LIO updates its PR metadata on REGISTER, even for this file-backed
+            # disposable target. Prepare the kernel's selected directory before login.
+            dbroot = Path((Path(root.path) / "dbroot").read_text().strip())
+            assert dbroot == Path("/etc/rtslib-fb-target") and dbroot.resolve(strict=True) == dbroot
+            assert dbroot.stat().st_uid == 0 and not dbroot.stat().st_mode & 0o022
+            reservations = dbroot / "pr"
+            reservations.mkdir(mode=0o700, exist_ok=True)
+            assert reservations.resolve(strict=True) == reservations and reservations.is_dir()
+            assert reservations.stat().st_uid == 0 and not reservations.stat().st_mode & 0o022
+        if action == "setup-high-4kn":
+            import high_capacity_fixture
+            assert block_size == "4096" and expected_hash == "high-4kn-v1"
+            high_capacity_fixture.create(image, nonce)
+        elif action == "setup-sparse":
             assert expected_hash == "sparse-3TiB-v1"
             assert not sparse_state.exists()
             large_fixture.create(image, nonce)
@@ -219,21 +244,49 @@ def main():
         else:
             assert not sparse_state.exists()
             incoming = staging / (nonce + ".img")
+            if action in ("setup-payload-4kn", "setup-payload-large-512"):
+                # 1 or 2 GiB does not fit the VM's tmpfs /tmp; the harness stages it on /var/tmp.
+                incoming = Path("/var/tmp") / (name + "-incoming") / (nonce + ".img")
             assert incoming.is_file() and not incoming.is_symlink()
-            if action == "setup-geometry":
+            if action == "setup-payload-4kn":
+                # A 2 GiB true-4Kn image that macOS partitioned.
+                assert block_size == "4096" and incoming.stat().st_size in (2048 * 1048576, 3072 * 1048576)
+            elif action == "setup-payload-large-512":
+                assert block_size == "512" and incoming.stat().st_size in (1024 * 1048576, 3072 * 1048576)
+            elif action == "setup-geometry" or (mounted_fault and action == "setup-fault-4kn"):
                 assert block_size == "4096"
-                geometry_fixture.validate(incoming)
+                geometry = geometry_fixture.validate(incoming)
+                if fault:
+                    assert geometry["diskGUID"] == nonce
             else:
                 assert incoming.stat().st_size == 128 * 1048576
             with incoming.open("rb") as stream:
                 assert hashlib.file_digest(stream, "sha256").hexdigest() == expected_hash
-            shutil.copyfile(incoming, image)
+            if action in ("setup-payload-4kn", "setup-payload-large-512"):
+                os.replace(incoming, image)
+            else:
+                shutil.copyfile(incoming, image)
+                incoming.unlink()
             image.chmod(0o600)
-            incoming.unlink()
         # Save ownership before touching configfs, so partial setup is recoverable.
         state.write_text(json.dumps({"nonce": nonce, "target": target_name, "store": store_name}))
         export_state.write_text(json.dumps({"digest": digest, "chap": chap, "blockSize": block_size}))
-        export(image, store_name, target_name, nonce, digest, chap, block_size, supplied)
+        backing = image
+        if action == "setup-fault-4kn":
+            assert block_size == "4096"
+            backing = storage_fault.start(image, fault)
+        elif action in ("setup-fault-512", "setup-payload-4kn", "setup-payload-large-512"):
+            # The harness stages the payload-sector digests beside the image.
+            assert (action, block_size, fault) in (
+                ("setup-fault-512", "512", storage_fault.PAYLOAD_SECTORS),
+                ("setup-payload-4kn", "4096", storage_fault.PAYLOAD_SECTORS_4KN),
+                ("setup-payload-large-512", "512", storage_fault.PAYLOAD_SECTORS_512_1G))
+            sectors = staging / (nonce + "-payload-sectors.json")
+            storage_fault.payload_sector_set(sectors)
+            shutil.copyfile(sectors, base / (nonce + "-payload-sectors.json"))
+            sectors.unlink()
+            backing = storage_fault.start(image, fault)
+        export(backing, store_name, target_name, nonce, digest, chap, block_size, supplied)
         # A later guest crash (scripts/test-lio-recovery.py) must find the image and this
         # ownership state; ext4 may otherwise leave unsynchronized new files empty.
         os.sync()
@@ -332,7 +385,8 @@ def main():
             print(json.dumps(fixture_status(RTSRoot(), image, swapped), sort_keys=True))
         elif action == "snapshot":
             assert not sparse_state.exists() and not filesystem_state.exists()
-            assert image.stat().st_size in (128 * 1048576, geometry_fixture.BYTE_COUNT)
+            assert image.stat().st_size in (128 * 1048576, geometry_fixture.BYTE_COUNT, 1024 * 1048576, 2048 * 1048576,
+                                            3072 * 1048576)
             # Do not sync here: it would mask a missing initiator cache flush.
             output = staging / (nonce + "-snapshot.img")
             assert not output.exists()
@@ -386,6 +440,9 @@ def main():
             if action == "deactivate":
                 print("PASS: disposable LIO exports removed; diagnostic images and ownership state retained")
                 return
+            if (base / "fault-fs").is_mount():
+                import storage_fault
+                storage_fault.unmount(base)
             image.unlink(missing_ok=True)
             swapped.unlink(missing_ok=True)
             export_state.unlink(missing_ok=True)

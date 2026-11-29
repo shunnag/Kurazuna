@@ -8,6 +8,9 @@ public protocol ByteTransport: Sendable {
     func receive(maximumLength: Int) async throws -> Data
     func receive(maximumLength: Int, waitingForActivity: Bool) async throws -> Data
     func close() async
+    /// Ends a connection that is being given up, discarding what was not yet sent where the
+    /// transport can. Without such a way, the same as `close()`.
+    func reset() async
 }
 
 public protocol ConnectableByteTransport: ByteTransport {
@@ -61,6 +64,8 @@ extension ByteTransport {
     public func receive(maximumLength: Int, waitingForActivity: Bool) async throws -> Data {
         try await receive(maximumLength: maximumLength)
     }
+
+    public func reset() async { await close() }
 }
 
 /// Resumes a continuation exactly once across completion, deadline and cancellation races.
@@ -250,6 +255,14 @@ public final class TCPTransport: ConnectableByteTransport, SendAdmissionTranspor
         deadlines.releaseWhenIdle()
     }
 
+    /// `forceCancel()` closes "without negotiation": TCP sends RST instead of FIN
+    /// (`nw_connection_force_cancel`, Network/connection.h). The graceful `cancel()` doesn't
+    /// guarantee whether sends still pending are delivered before the connection closes.
+    public func reset() async {
+        connection.forceCancel()
+        deadlines.releaseWhenIdle()
+    }
+
     func cancellationObserved() async -> Bool {
         await withCheckedContinuation { continuation in
             queue.async {
@@ -312,7 +325,9 @@ public final class TCPTransport: ConnectableByteTransport, SendAdmissionTranspor
                         try await deadlines.sleep(until: deadline.advanced(by: deadlineExtension()))
                     } catch { return }
                     guard clock.now >= deadline.advanced(by: deadlineExtension()) else { continue }
-                    if completion.finish(.failure(timeoutError())) { connection.cancel() }
+                    // A send or receive that timed out abandons the connection: reset it, so a
+                    // send stuck behind a stalled peer is not delivered later.
+                    if completion.finish(.failure(timeoutError())) { connection.forceCancel() }
                     return
                 }
             }

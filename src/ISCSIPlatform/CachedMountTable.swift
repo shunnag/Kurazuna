@@ -15,11 +15,12 @@ struct CachedMountTable: Sendable {
         let path: String
         let owner: uid_t
         let flags: UInt32
+        let isFSKit: Bool
         let fileSystemID: FileSystemID?
 
         init(
             type: String, source: String, path: String, owner: uid_t, flags: UInt32,
-            fileSystemID: FileSystemID? = nil
+            fileSystemID: FileSystemID? = nil, isFSKit: Bool = false
         ) {
             self.type = type
             self.source = source
@@ -27,6 +28,7 @@ struct CachedMountTable: Sendable {
             self.owner = owner
             self.flags = flags
             self.fileSystemID = fileSystemID
+            self.isFSKit = isFSKit
         }
     }
 
@@ -57,7 +59,8 @@ struct CachedMountTable: Sendable {
                     type: type, source: source, path: path, owner: entry.f_owner,
                     flags: entry.f_flags,
                     fileSystemID: FileSystemID(
-                        first: entry.f_fsid.val.0, second: entry.f_fsid.val.1))
+                        first: entry.f_fsid.val.0, second: entry.f_fsid.val.1),
+                    isFSKit: entry.f_flags_ext & UInt32(MNT_EXT_FSKIT) != 0)
             }
         }
         throw ProtocolError.busy

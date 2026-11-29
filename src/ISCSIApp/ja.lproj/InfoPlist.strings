@@ -1,1 +1,2 @@
 "NSLocalNetworkUsageDescription" = "ネットワーク上のストレージサーバに接続して、このMacでディスクを使用します。";
+"NSSystemExtensionUsageDescription" = "4096バイトの論理セクタを使うディスクに接続するため、KurazunaがSCSIドライバを使用します。";

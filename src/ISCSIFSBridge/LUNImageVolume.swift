@@ -20,7 +20,28 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
     FSVolume.XattrOperations, @unchecked Sendable
 {
     public static let imageName = "Disk.img"
+    struct ImageWriteCompletion: Sendable {
+        let id: UUID
+        let synchronize: @Sendable () async throws -> Void
+        let record: @Sendable () async throws -> Void
+        let outstanding = DispatchGroup()
+    }
+    private let imageWriteCompletion: ImageWriteCompletion?
+    private var imageDrain: Task<Void, Never>?
+    private var imageIOFailed = false
+    var isImageDraining: Bool { itemLock.withLock { imageDrain != nil } }
     private let disk: any ImageDisk
+    private let fileName: String
+    struct ReplacementSource: Sendable {
+        let name: String
+        let disk: any ImageDisk
+        let size: UInt64
+        let replace: @Sendable () async throws -> Void
+    }
+    private let replacementSource: ReplacementSource?
+    private let sourceItem: ImageItem?
+    private var didReplace = false  // protected by itemLock
+    private let fileByteCount: UInt64
     private let reservedDisk: ReservedRemoteDisk?
     // Constructed before any caller Task boundary; cancellation can revoke the
     // original lower owner even before normal completion has published its task.
@@ -53,7 +74,7 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
     private var recoveryAttempt: RecoveryAttempt?
     // FSKit reports the aggregate access remaining after a close, not the access
     // being closed. Only access this state while holding ioGate.
-    private var imageOpenModes: FSVolume.OpenModes = []
+    private var imageOpenModes: [ImageNode: FSVolume.OpenModes] = [:]
     #if ISCSI_FSKIT_CACHE_DIAGNOSTIC
         // Separate from the old aggregate access modes. All fields use itemLock;
         // disk operations still use ioGate. The OS has closed the item even when
@@ -106,6 +127,23 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
             ioDiagnostics: IODiagnostics.live(layer: .volume, scopeID: owner))
     }
 
+    convenience init(
+        disk: any ImageDisk, identifier: UUID, resourceIdentity: Data?,
+        sourceCapacity: DiskCapacity, connectionRoute: ConnectionRouteReport,
+        imageWriteCompletion: ImageWriteCompletion?,
+        fileName: String = LUNImageVolume.imageName, fileByteCount: UInt64? = nil,
+        replacementSource: ReplacementSource? = nil
+    ) {
+        let owner = UUID()
+        self.init(
+            disk: disk, identifier: identifier, resourceIdentity: resourceIdentity,
+            sourceCapacity: sourceCapacity, connectionRoute: connectionRoute, owner: owner,
+            lifecycleObserver: VolumeLifecycleDiagnostics.log,
+            ioDiagnostics: IODiagnostics.live(layer: .volume, scopeID: owner),
+            imageWriteCompletion: imageWriteCompletion, fileName: fileName,
+            fileByteCount: fileByteCount, replacementSource: replacementSource)
+    }
+
     /// Holds the live reservation owner for this raw image's entire volume lifetime.
     public convenience init(
         reservedDisk: ReservedRemoteDisk, identifier: UUID,
@@ -143,9 +181,17 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
         lifecycleObserver: @escaping VolumeLifecycleDiagnostics.Observer,
         ioDiagnostics: IODiagnostics.Recorder? = nil,
         recoveryControl: (any LUNRecoveryControl)? = nil,
-        unmountBehavior: ReservedUnmountBehavior = .abandon
+        unmountBehavior: ReservedUnmountBehavior = .abandon,
+        imageWriteCompletion: ImageWriteCompletion? = nil,
+        fileName: String = LUNImageVolume.imageName, fileByteCount: UInt64? = nil,
+        replacementSource: ReplacementSource? = nil
     ) {
+        self.imageWriteCompletion = imageWriteCompletion
         self.disk = disk
+        self.replacementSource = replacementSource
+        self.sourceItem = replacementSource.map { _ in ImageItem(owner: owner, node: .source) }
+        self.fileName = fileName
+        self.fileByteCount = fileByteCount ?? disk.capacity.byteCount
         reservedDisk = (disk as? ReservedVolumeDisk)?.reserved
         reservedTransportCompletion = reservedDisk?.transportCompletion()
         normalTransportCancellation = VolumeTransportCancellation(
@@ -169,7 +215,7 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
     public var maximumXattrSize: Int { LocalXattrs.maximumValueSize }
     public var restrictsOwnershipChanges: Bool { true }
     public var truncatesLongNames: Bool { false }
-    public var maximumFileSize: UInt64 { disk.capacity.byteCount }
+    public var maximumFileSize: UInt64 { max(fileByteCount, replacementSource?.size ?? 0) }
 
     // FSKit reads this policy after mount completes. Keep the kernel's mount
     // mode consistent with the immutable access mode of the remote disk.
@@ -201,7 +247,7 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
         result.totalBlocks += reserve
         result.freeBlocks = reserve
         result.availableBlocks = reserve
-        result.totalFiles = 2
+        result.totalFiles = itemLock.withLock { replacementSource != nil && !didReplace ? 3 : 2 }
         result.freeFiles = 0
         return result
     }
@@ -342,12 +388,50 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
     public func unmount() async {
         // FSKit sends synchronize before teardown. This callback has no error return.
         await withLifecycle(.unmount) {
-            if self.reservedUnmountBehavior == .attemptTransportCompletion {
+            if let completion = self.imageWriteCompletion {
+                await self.drainImage(completion)
+            } else if self.reservedUnmountBehavior == .attemptTransportCompletion {
                 _ = await self.finishTransportAfterDrainingIO()
             }
             // Always join cleanup, including cancellation or an unmet final barrier.
             await self.shutdown()
         }
+    }
+
+    /// Only FSKit's unmount calls this operation. Generic shutdown interrupts the transport.
+    /// The host still needs independent evidence of normal inner and outer disk ejection.
+    private func drainImage(_ completion: ImageWriteCompletion) async {
+        let task = itemLock.withLock { () -> Task<Void, Never>? in
+            if let imageDrain { return imageDrain }
+            guard mountCompleted, closingTask == nil else { return nil }
+            let task = Task {
+                await withCheckedContinuation { continuation in
+                    completion.outstanding.notify(queue: .global()) { continuation.resume() }
+                }
+                do {
+                    try self.checkActiveIO()
+                    try self.itemLock.withLock {
+                        guard self.imageOpenModes.isEmpty, !self.imageIOFailed else {
+                            throw POSIXError(.EBUSY)
+                        }
+                        #if ISCSI_FSKIT_CACHE_DIAGNOSTIC
+                            guard self.cacheCloseTask == nil, !self.cacheItemOpen,
+                                !self.cacheFinalBarrierNeeded, self.cacheBarrierFailure == nil
+                            else { throw POSIXError(.EBUSY) }
+                        #endif
+                    }
+                    try await completion.synchronize()
+                    try self.checkActiveIO()
+                    try await completion.record()
+                } catch {
+                    // FSKit cannot return an unmount error. Withhold the receipt, so the
+                    // host retains the reservation and reports the missing completion.
+                }
+            }
+            imageDrain = task
+            return task
+        }
+        await task?.value
     }
 
     public func shutdown() async {
@@ -441,7 +525,7 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
                 .synchronize, flags: UInt64(bitPattern: Int64(flags.rawValue))
             ) {
                 trace?.record(.validated)
-                try await self.diskIO(trace: trace) {
+                try await self.diskIO(trace: trace, mutating: true) {
                     try await IODiagnostics.backend(.synchronize, trace: trace) { _ in
                         try await self.synchronizeBackend()
                     }
@@ -596,12 +680,39 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
     public func reclaimItem(
         _ item: FSItem, replyHandler reply: @escaping @Sendable ((any Error)?) -> Void
     ) {
-        itemLock.withLock {
-            do {
-                _ = try checked(item)
-                _ = item.tryReclaim({})
-                reply(nil)
-            } catch { reply(error) }
+        guard let node = item as? ImageItem, node.owner == owner else {
+            reply(POSIXError(.ESTALE))
+            return
+        }
+        guard replacementSource != nil, node === imageItem else {
+            itemLock.withLock { _ = node.tryReclaim({}) }
+            reply(nil)
+            return
+        }
+        // Serialize against publication and in-flight I/O, including an unmount-time
+        // reclaim after normal disk admission closes. Lookup replies use itemLock.
+        Task {
+            do { try await ioGate.acquire() } catch {
+                reply(Self.posixIOError(error))
+                return
+            }
+            let retired = itemLock.withLock {
+                let first = didReplace && !node.reclaimedAfterReplacement.load(ordering: .acquiring)
+                let accepted = node.tryReclaim {
+                    if first { node.reclaimedAfterReplacement.store(true, ordering: .releasing) }
+                }
+                return first && accepted
+            }
+            if retired {
+                // The host has released the old object. The hidden entry still owns
+                // the allocation until a target-fenced reclamation can retire it.
+                VolumeLifecycleDiagnostics.Trace(
+                    volumeID: owner, operation: .reclaimDisplacedItem, flags: 0,
+                    observer: lifecycleObserver
+                ).record(.finished)
+            }
+            await ioGate.release()
+            reply(nil)
         }
     }
 
@@ -615,11 +726,25 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
                 guard try checked(directory).directory else { throw POSIXError(.ENOTDIR) }
                 switch name.string {
                 case ".", "..": reply(rootItem, FSFileName(string: name.string!), nil)
-                case Self.imageName: reply(imageItem, FSFileName(string: Self.imageName), nil)
+                case fileName:
+                    reply(didReplace ? sourceItem : imageItem, FSFileName(string: fileName), nil)
+                case let value? where !didReplace && value == replacementSource?.name:
+                    reply(sourceItem, FSFileName(string: value), nil)
                 default: throw POSIXError(.ENOENT)
                 }
             } catch { reply(nil, nil, error) }
         }
+    }
+
+    private func identifier(of node: ImageItem) -> FSItem.Identifier {
+        node.directory ? .rootDirectory : FSItem.Identifier(node.node == .source ? 4 : 3)
+    }
+
+    private func backing(of node: ImageItem) -> (disk: any ImageDisk, size: UInt64) {
+        if node.node == .source, let replacementSource {
+            return (replacementSource.disk, replacementSource.size)
+        }
+        return (disk, fileByteCount)
     }
 
     public func attributes(_ desiredAttributes: FSItem.GetAttributesRequest, of item: FSItem)
@@ -633,18 +758,19 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
         try itemLock.withLock {
             let node = try checked(item)
             let result = FSItem.Attributes()
-            result.fileID = node.directory ? .rootDirectory : FSItem.Identifier(3)
+            result.fileID = identifier(of: node)
             result.parentID = .rootDirectory
             result.type = node.directory ? .directory : .file
             // Only an explicit diagnostic control needs owner metadata writes. The
             // namespace remains immutable; create/remove/setAttributes still refuse.
             result.mode =
                 node.directory
-                ? (recoveryControl == nil ? 0o500 : 0o700) : (disk.isReadOnly ? 0o400 : 0o600)
+                ? (recoveryControl == nil && replacementSource == nil ? 0o500 : 0o700)
+                : (disk.isReadOnly ? 0o400 : 0o600)
             result.uid = geteuid()
             result.gid = getegid()
-            result.linkCount = node.directory ? 2 : 1
-            result.size = node.directory ? 0 : disk.capacity.byteCount
+            result.linkCount = node.directory ? 2 : (didReplace && item === imageItem ? 0 : 1)
+            result.size = node.directory ? 0 : backing(of: node).size
             result.allocSize = result.size
             result.flags = 0
             result.supportsLimitedXAttrs = false
@@ -671,6 +797,12 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
             FSFileName(string: ConnectionDescriptor.connectionStateAttributeName),
             FSFileName(string: ConnectionDescriptor.sourceBlockSizeAttributeName),
         ]
+        if item === rootItem, imageWriteCompletion != nil {
+            names.append(FSFileName(string: ConnectionDescriptor.imageWriteIDAttributeName))
+        }
+        if item === rootItem, disk is GuardedImageDisk {
+            names.append(FSFileName(string: ConnectionDescriptor.sectorWriteGuardAttributeName))
+        }
         if resourceIdentity?.count == 32 {
             names.insert(FSFileName(string: ConnectionDescriptor.identityAttributeName), at: 0)
         }
@@ -694,6 +826,15 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
 
     public func xattr(named name: FSFileName, of item: FSItem) async throws -> Data {
         _ = try checked(item)
+        if name.string == ConnectionDescriptor.imageWriteIDAttributeName {
+            guard item === rootItem, let imageWriteCompletion else { throw POSIXError(.ENOATTR) }
+            return Data(imageWriteCompletion.id.uuidString.utf8)
+        }
+        if name.string == ConnectionDescriptor.sectorWriteGuardAttributeName {
+            // Only this extension's own content check installs the guard; see GuardedImageDisk.
+            guard item === rootItem, disk is GuardedImageDisk else { throw POSIXError(.ENOATTR) }
+            return ConnectionDescriptor.sectorWriteGuardValue
+        }
         if name.string == LUNRecoveryControlAttributes.command { throw POSIXError(.ENOATTR) }
         if name.string == ConnectionDescriptor.connectionControlAttributeName {
             throw POSIXError(.ENOATTR)
@@ -741,9 +882,17 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
                 return DiskConnectionState.closed.encoded
             }
             let state = await disk.connectionState()
+            // A guarded image whose write was refused, or failed otherwise, has stopped for good:
+            // a refusal latches, and any failed write withholds its normal completion. Its
+            // session may still be connected, or reconnecting, and reads continue. Only this
+            // answer to the app says so; the disk's own state still admits reads and opens
+            // (`checkConnectedIO`). Other images report their session as before.
+            let guarded = disk as? GuardedImageDisk
+            let latched = guarded?.violation != nil
             return itemLock.withLock {
                 if closingTask != nil { return DiskConnectionState.closed.encoded }
-                if reservedFailure != nil || recoveryAttempt != nil {
+                let writesStopped = latched || (guarded != nil && imageIOFailed)
+                if reservedFailure != nil || recoveryAttempt != nil || writesStopped {
                     return DiskConnectionState.interrupted.encoded
                 }
                 #if ISCSI_FSKIT_CACHE_DIAGNOSTIC
@@ -808,6 +957,8 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
             return
         }
         guard name != ConnectionDescriptor.identityAttributeName,
+            name != ConnectionDescriptor.imageWriteIDAttributeName,
+            name != ConnectionDescriptor.sectorWriteGuardAttributeName,
             name != ConnectionDescriptor.readOnlyConnectionControlAttributeName,
             name != ConnectionDescriptor.connectionStateAttributeName,
             name != ConnectionDescriptor.sourceBlockSizeAttributeName,
@@ -839,34 +990,48 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
             -> Bool
     ) throws -> FSDirectoryVerifier {
         guard try checked(directory).directory else { throw POSIXError(.ENOTDIR) }
-        guard cookie.rawValue <= 3 else {
+        let (entries, generation) = itemLock.withLock { () -> ([(String, ImageItem)], UInt64) in
+            if let replacementSource, let sourceItem {
+                if didReplace { return ([(fileName, sourceItem)], 2) }
+                return ([(fileName, imageItem), (replacementSource.name, sourceItem)], 1)
+            }
+            return ([(fileName, imageItem)], 1)
+        }
+        guard verifier.rawValue == 0 || verifier.rawValue == generation else {
+            throw POSIXError(.ESTALE)
+        }
+        guard cookie.rawValue <= UInt64(2 + entries.count) else {
             throw NSError(
                 domain: NSPOSIXErrorDomain, code: FSError.Code.invalidDirectoryCookie.rawValue)
         }
-        guard verifier.rawValue == 0 || verifier.rawValue == 1 else { throw POSIXError(.ESTALE) }
-        // Cookies describe positions in the same immutable namespace in both
-        // readdir modes. Attribute enumerations omit the two root aliases.
-        let names = [".", "..", Self.imageName]
-        for index in Int(cookie.rawValue)..<names.count {
-            if attributes != nil, index < 2 { continue }
-            let isImage = index == 2
-            let packed = packEntry(
-                FSFileName(string: names[index]), isImage ? .file : .directory,
-                isImage ? FSItem.Identifier(3) : .rootDirectory,
-                FSDirectoryCookie(rawValue: UInt64(index + 1)),
-                attributes == nil ? nil : try makeAttributes(of: imageItem))
-            if !packed { break }
+        for index in Int(cookie.rawValue)..<(2 + entries.count) {
+            if index < 2 {
+                if attributes != nil { continue }
+                guard
+                    packEntry(
+                        FSFileName(string: index == 0 ? "." : ".."), .directory, .rootDirectory,
+                        FSDirectoryCookie(rawValue: UInt64(index + 1)), nil)
+                else { break }
+            } else {
+                let (name, node) = entries[index - 2]
+                guard
+                    packEntry(
+                        FSFileName(string: name), .file, identifier(of: node),
+                        FSDirectoryCookie(rawValue: UInt64(index + 1)),
+                        attributes == nil ? nil : try makeAttributes(of: node))
+                else { break }
+            }
         }
-        return FSDirectoryVerifier(rawValue: 1)
+        return FSDirectoryVerifier(rawValue: generation)
     }
 
     public func openItem(_ item: FSItem, modes: FSVolume.OpenModes) async throws {
         try await withLifecycle(.open, flags: UInt64(modes.rawValue)) {
             let node = try self.checkedOpen(item, modes: modes)
             guard !node.directory else { return }
-            try await self.diskIO {
+            try await self.diskIO(for: node) {
                 try await self.checkConnectedIO()
-                self.imageOpenModes.formUnion(modes)
+                self.imageOpenModes[node.node, default: []].formUnion(modes)
             }
         }
     }
@@ -875,17 +1040,20 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
         let reference = ImageItemReference(value: item)
         try await IODiagnostics.withOperation(.close, recorder: ioDiagnostics) { trace in
             try await self.withLifecycle(.close, flags: UInt64(modes.rawValue)) {
-                guard !(try self.checked(reference.value).directory) else { return }
+                let node = try self.checked(reference.value)
+                guard !node.directory else { return }
                 trace?.record(.validated)
-                try await self.diskIO(trace: trace) {
-                    if self.imageOpenModes.contains(.write), !modes.contains(.write) {
+                try await self.diskIO(for: node, trace: trace, mutating: true) {
+                    if self.imageOpenModes[node.node]?.contains(.write) == true,
+                        !modes.contains(.write)
+                    {
                         try await IODiagnostics.backend(.synchronize, trace: trace) { _ in
                             try await self.synchronizeBackend()
                         }
                     }
                     // Keep write access pending if its barrier failed. A later explicit
                     // close must not silently forget that failure; never retry it here.
-                    self.imageOpenModes = modes
+                    self.imageOpenModes[node.node] = modes.isEmpty ? nil : modes
                 }
             }
         }
@@ -923,22 +1091,23 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
     ) async throws -> Int {
         let reference = ImageItemReference(value: item)
         return try await IODiagnostics.withOperation(.read, recorder: ioDiagnostics) { trace in
-            guard !(try checked(reference.value).directory) else { throw POSIXError(.EISDIR) }
+            let node = try checked(reference.value)
+            guard !node.directory else { throw POSIXError(.EISDIR) }
+            let file = backing(of: node)
             guard offset >= 0, length >= 0 else { throw POSIXError(.EINVAL) }
             let available =
-                UInt64(offset) < disk.capacity.byteCount
-                ? disk.capacity.byteCount - UInt64(offset) : 0
+                UInt64(offset) < file.size ? file.size - UInt64(offset) : 0
             let count = Int(min(UInt64(length), available))
             guard bufferLength >= count else { throw POSIXError(.EFAULT) }
             trace?.record(.validated)
-            return try await diskIO(trace: trace) {
+            return try await diskIO(for: node, trace: trace) {
                 var cursor = 0
                 while cursor < count {
                     try self.checkActiveIO(trace: trace)
                     let size = min(self.maximumIOChunk, count - cursor)
                     let chunkOffset = offset + Int64(cursor)
                     let data = try await IODiagnostics.backend(.read, trace: trace) { _ in
-                        try await self.disk.read(offset: chunkOffset, length: size)
+                        try await file.disk.read(offset: chunkOffset, length: size)
                     }
                     try self.checkActiveIO(trace: trace)
                     guard data.count == size else { throw POSIXError(.EIO) }
@@ -953,16 +1122,22 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
     public func write(contents: Data, to item: FSItem, at offset: off_t) async throws -> Int {
         let reference = ImageItemReference(value: item)
         return try await IODiagnostics.withOperation(.write, recorder: ioDiagnostics) { trace in
-            guard !(try checked(reference.value).directory) else { throw POSIXError(.EISDIR) }
+            let node = try checked(reference.value)
+            guard !node.directory else { throw POSIXError(.EISDIR) }
+            let file = backing(of: node)
             guard !disk.isReadOnly else { throw POSIXError(.EROFS) }
             guard offset >= 0 else { throw POSIXError(.EINVAL) }
-            guard UInt64(offset) <= disk.capacity.byteCount,
-                UInt64(contents.count) <= disk.capacity.byteCount - UInt64(offset)
+            guard UInt64(offset) <= file.size,
+                UInt64(contents.count) <= file.size - UInt64(offset)
             else { throw POSIXError(.ENOSPC) }
             trace?.record(.validated)
-            try await diskIO(trace: trace) {
-                if let sparse = self.disk as? SparseImageDisk {
+            try await diskIO(for: node, trace: trace, mutating: true) {
+                if let sparse = file.disk as? SparseImageDisk {
                     try sparse.validateWrite(offset: offset, data: contents)
+                }
+                // Refuse a partition map or format change before any chunk is sent.
+                if let guarded = file.disk as? GuardedImageDisk {
+                    try await guarded.admit(offset: offset, data: contents)
                 }
                 #if ISCSI_FSKIT_CACHE_DIAGNOSTIC
                     if !contents.isEmpty {
@@ -974,7 +1149,7 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
                 // target restart that lost earlier chunks with its cache. Send every chunk
                 // again until all of them and a GOOD flush happen within one epoch; the
                 // buffer is still held. Retrying only the interrupted command isn't enough.
-                try await self.disk.repeatingWithinOneEpoch {
+                try await file.disk.repeatingWithinOneEpoch {
                     var cursor = 0
                     while cursor < contents.count {
                         try self.checkActiveIO(trace: trace)
@@ -983,7 +1158,7 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
                         let chunkOffset = offset + Int64(cursor)
                         let chunk = Data(contents[start..<(start + size)])
                         try await IODiagnostics.backend(.write, trace: trace) { _ in
-                            try await self.disk.write(offset: chunkOffset, data: chunk)
+                            try await file.disk.write(offset: chunkOffset, data: chunk)
                         }
                         try self.checkActiveIO(trace: trace)
                         cursor += size
@@ -1024,7 +1199,17 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
         _ item: FSItem, inDirectory sourceDirectory: FSItem, named sourceName: FSFileName,
         to destinationName: FSFileName, inDirectory destinationDirectory: FSItem, overItem: FSItem?
     ) async throws -> FSFileName {
-        throw POSIXError(.EPERM)
+        guard let replacementSource, let sourceItem else { throw POSIXError(.EPERM) }
+        guard sourceDirectory === rootItem, destinationDirectory === rootItem,
+            item === sourceItem, overItem === imageItem,
+            sourceName.string == replacementSource.name, destinationName.string == fileName
+        else { throw POSIXError(.EPERM) }
+        try await diskIO(mutating: true) {
+            guard !self.itemLock.withLock({ self.didReplace }) else { throw POSIXError(.ESTALE) }
+            try await replacementSource.replace()
+            self.itemLock.withLock { self.didReplace = true }
+        }
+        return FSFileName(string: fileName)
     }
 
     public func removeItem(_ item: FSItem, named name: FSFileName, fromDirectory directory: FSItem)
@@ -1055,7 +1240,9 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
     }
 
     private func checked(_ item: FSItem) throws -> ImageItem {
-        guard let node = item as? ImageItem, node.owner == owner else { throw POSIXError(.ESTALE) }
+        guard let node = item as? ImageItem, node.owner == owner,
+            !node.reclaimedAfterReplacement.load(ordering: .acquiring)
+        else { throw POSIXError(.ESTALE) }
         return node
     }
 
@@ -1078,12 +1265,35 @@ public final class LUNImageVolume: FSVolume, FSVolume.Operations, FSVolume.ReadW
     }
 
     private func diskIO<Value: Sendable>(
-        trace: IODiagnostics.Trace? = nil, cleanup: CacheCloseAdmission? = nil,
+        for item: ImageItem? = nil, trace: IODiagnostics.Trace? = nil,
+        cleanup: CacheCloseAdmission? = nil,
+        mutating: Bool = false,
         _ work: @Sendable () async throws -> Value
     ) async throws -> Value {
         do {
-            let admission = try captureIOAdmission(trace: trace, cleanup: cleanup)
-            return try await performIO(admission: admission, trace: trace, work)
+            if let completion = imageWriteCompletion {
+                try itemLock.withLock {
+                    guard imageDrain == nil, closingTask == nil else { throw POSIXError(.EIO) }
+                    completion.outstanding.enter()
+                }
+            }
+            defer { imageWriteCompletion?.outstanding.leave() }
+            let result: Result<Value, POSIXError>
+            do {
+                let admission = try captureIOAdmission(trace: trace, cleanup: cleanup)
+                result = try await performIO(admission: admission, trace: trace) {
+                    if let item, item.reclaimedAfterReplacement.load(ordering: .acquiring) {
+                        return .failure(POSIXError(.ESTALE))
+                    }
+                    return .success(try await work())
+                }
+            } catch {
+                if mutating && imageWriteCompletion != nil {
+                    itemLock.withLock { imageIOFailed = true }
+                }
+                throw error
+            }
+            return try result.get()
         } catch { throw Self.posixIOError(error) }
     }
 
@@ -1308,7 +1518,9 @@ private final class VolumeTransportCancellation: Sendable {
                 }
                 let task = try itemLock.withLock { () -> Task<POSIXError?, Never>? in
                     if let cacheCloseTask { return cacheCloseTask }
-                    guard normalTransportTask == nil else { throw POSIXError(.EIO) }
+                    guard normalTransportTask == nil, imageDrain == nil else {
+                        throw POSIXError(.EIO)
+                    }
                     guard cacheItemOpen || cacheFinalBarrierNeeded else { return nil }
                     let admission = CacheCloseAdmission()
                     cacheCloseAdmission = admission
@@ -1326,7 +1538,7 @@ private final class VolumeTransportCancellation: Sendable {
                         var failure: POSIXError?
                         if barrierNeeded {
                             do {
-                                try await self.diskIO(cleanup: admission) {
+                                try await self.diskIO(cleanup: admission, mutating: true) {
                                     do {
                                         try await self.synchronizeBackend()
                                         try self.checkActiveIO()

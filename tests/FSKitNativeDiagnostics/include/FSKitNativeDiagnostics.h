@@ -34,6 +34,10 @@ typedef struct {
 // root, readonly, foreign-owner or mismatched filesystems before mount(MNT_UPDATE).
 ISCSITestSyncMount iscsi_test_hfs_sync_mount(const char *volume, const char *device);
 
+// A dedicated probe process calls fchdir on its verified fixture directory first.
+// Use that directory for the update and compare its actual mount path with volume.
+ISCSITestSyncMount iscsi_test_hfs_sync_mount_in_cwd(const char *volume, const char *device);
+
 // Test only: update a private, writable, caller-owned FSKit bridge whose full
 // mountpoint and resource URL match. No DiskImages attachment is involved.
 // The caller selects its edition explicitly; only the two known FSKit types are accepted.

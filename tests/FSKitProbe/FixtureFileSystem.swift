@@ -14,7 +14,10 @@ enum FixtureFileSystem: String, Codable {
         ProcessInfo.processInfo.environment["ISCSI_TEST_GEOMETRY_PLAIN_HFS"] == "1"
     }
 
-    private struct Manifest: Decodable { let fileSystem: FixtureFileSystem }
+    struct Manifest: Decodable {
+        let fileSystem: FixtureFileSystem
+        var companionExFAT: Bool? = nil
+    }
 
     private struct Space: Codable {
         let total: UInt64
@@ -56,14 +59,25 @@ enum FixtureFileSystem: String, Codable {
         print("PASS: native filesystem space agrees with its prepared reference (within 1 MiB)")
     }
 
-    static func at(_ root: URL) throws -> Self {
+    static func manifest(at root: URL) throws -> Manifest {
         let manifest = root.appendingPathComponent("Fixture.json")
-        guard FileManager.default.fileExists(atPath: manifest.path) else { return .apfs }
+        guard FileManager.default.fileExists(atPath: manifest.path) else {
+            return Manifest(fileSystem: .apfs)
+        }
         let handle = try FileHandle(forReadingFrom: manifest)
         defer { try? handle.close() }
         let data = try handle.read(upToCount: 1025) ?? Data()
         guard data.count <= 1024 else { throw ProtocolError.limitExceeded("fixture manifest") }
-        let format = try JSONDecoder().decode(Manifest.self, from: data).fileSystem
+        let result = try JSONDecoder().decode(Manifest.self, from: data)
+        if result.companionExFAT == true && result.fileSystem != .hfsPlus {
+            throw ProtocolError.malformed(
+                "two-partition 4Kn fixture requires journaled HFS+ and ExFAT")
+        }
+        return result
+    }
+
+    static func at(_ root: URL) throws -> Self {
+        let format = try manifest(at: root).fileSystem
         if usesPlainHFSGeometryControl {
             guard format == .hfsPlus,
                 ProcessInfo.processInfo.environment["ISCSI_TEST_ATTACH_METHOD"] == "legacy-4k"

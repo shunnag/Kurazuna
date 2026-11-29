@@ -197,8 +197,10 @@ private func fixture(
     return (coordinator, backend, journal, id)
 }
 
+/// A connected disk; one whose writes stopped is offered a forced release at once (see
+/// aDiskWhoseWritesStoppedIsOfferedForceEjectionWithoutAFailedEject).
 @Test private func forceEjectionNeedsAFailedNormalEjectAndPreviewDoesNotEject() async throws {
-    let (coordinator, backend, journal, id) = try await fixture()
+    let (coordinator, backend, journal, id) = try await fixture(state: .connected)
     await #expect(throws: AttachmentError.recoveryRequired) {
         try await coordinator.prepareForceEjection(id)
     }
@@ -224,14 +226,15 @@ private func fixture(
     #expect(await backend.forceAttempts == 1)
 }
 
-// Any failed normal eject offers force, in every connection state. The confirmation
-// reports a lost connection only when the observed state isn't connected.
+// Any failed normal eject offers force, in every connection state; a writable disk whose
+// writes stopped (interrupted) is offered it before. The confirmation reports a lost
+// connection only when the observed state isn't connected.
 @Test(arguments: [DiskConnectionState.connected, .unknown, .interrupted, .closed])
 private func everyFailedNormalEjectOffersForceEjection(_ state: DiskConnectionState)
     async throws
 {
     let (coordinator, backend, _, id) = try await fixture(state: state)
-    #expect(!(await coordinator.canPrepareForceEjection(id)))
+    #expect(await coordinator.canPrepareForceEjection(id) == (state == .interrupted))
     await #expect(throws: POSIXError(.EBUSY)) { try await coordinator.eject(id) }
     #expect(await coordinator.canPrepareForceEjection(id))
     let request = try await coordinator.prepareForceEjection(id)
@@ -667,4 +670,21 @@ private func aReleaseRefusedByItsChecksNeverStopsReconnecting(_ change: String) 
     await backend.change("absent")
     try await coordinator.forceEject(request)
     #expect(await backend.releaseSteps == ["abandon", "bridge"])
+}
+
+/// A writable disk whose writes stopped can't complete a normal ejection, whatever that
+/// ejection would fail with, so its forced release is offered without one and completes.
+@Test private func aDiskWhoseWritesStoppedIsOfferedForceEjectionWithoutAFailedEject()
+    async throws
+{
+    let (coordinator, backend, journal, id) = try await fixture(state: .interrupted)
+    #expect(await coordinator.canPrepareForceEjection(id))
+    let request = try await coordinator.prepareForceEjection(id)
+    #expect(request.reportsLostConnection)
+    #expect(await backend.normalAttempts == 0)
+    try await coordinator.forceEject(request)
+    #expect(await backend.forceAttempts == 1)
+    #expect(await backend.normalAttempts == 0)
+    #expect(journal.load().isEmpty)
+    #expect(await coordinator.disks.isEmpty)
 }

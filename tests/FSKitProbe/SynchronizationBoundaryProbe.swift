@@ -32,6 +32,9 @@ enum SynchronizationBoundaryProbe {
 
     static func run(
         root: URL, volume: URL, contents: Data, deviceSync: HFSDeviceSyncProbe? = nil,
+        verifiedDirectory: Int32? = nil, postFullsyncCopy: (() throws -> Void)? = nil,
+        readLocalJournal: (() throws -> Data)? = nil, cloneFirst: Bool = false,
+        progress: ((String) -> Void)? = nil,
         checkpoint: () throws -> Void
     ) throws {
         defer { deviceSync?.close() }
@@ -65,27 +68,47 @@ enum SynchronizationBoundaryProbe {
             guard !overflow else { throw ProtocolError.invalidState }
             return ticks / UInt64(base.denom)
         }
-        let target = volume.appendingPathComponent("FSKit-written.txt")
+        let parent =
+            verifiedDirectory.map { dup($0) }
+            ?? open(volume.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        guard parent >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(parent) }
+        func sampleJournal(_ read: () throws -> Data) throws -> [String: Any] {
+            let started = try now()
+            let header = try read()
+            let completed = try now()
+            return [
+                "startedNS": started, "completedNS": completed,
+                "header": header.map { String(format: "%02x", $0) }.joined(),
+            ]
+        }
+        var journalReads: [String: Any] = [:]
+        if let readLocalJournal {
+            journalReads["initial"] = try sampleJournal(readLocalJournal)
+        }
         let flags =
             O_WRONLY | O_CLOEXEC | O_NOFOLLOW
             | (mode == "create" ? O_CREAT | O_EXCL : 0)
-        let fd = open(target.path, flags, 0o600)
+        progress?("open-test-file")
+        let fd = openat(parent, "FSKit-written.txt", flags, 0o600)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? file.close() }
-        let parent = open(volume.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
-        guard parent >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        defer { close(parent) }
         var status = stat()
         var directory = stat()
+        progress?("verify-test-file")
         guard fstat(fd, &status) == 0, fstat(parent, &directory) == 0,
             status.st_mode & S_IFMT == S_IFREG, directory.st_mode & S_IFMT == S_IFDIR,
             status.st_dev == directory.st_dev,
             status.st_size == off_t(initialSize)
         else { throw ProtocolError.invalidState }
+        progress?("write-test-file")
         try file.write(contentsOf: contents)
-        if mode == "shrink", ftruncate(fd, off_t(contents.count)) != 0 {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        if mode == "shrink" {
+            progress?("truncate-test-file")
+            if ftruncate(fd, off_t(contents.count)) != 0 {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
         }
         var boundaries: [[String: Any]] = []
         func sample(_ name: String, errorCodeResult: Bool = false, _ operation: () -> Int32)
@@ -103,6 +126,14 @@ enum SynchronizationBoundaryProbe {
         func volumeSync() throws {
             try sample("volume-fullsync", errorCodeResult: true) {
                 fsync_volume_np(fd, SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT)
+            }
+        }
+        var localCopy: [String: UInt64]?
+        func cloneIfRequested() throws {
+            if let postFullsyncCopy {
+                let start = try now()
+                try postFullsyncCopy()
+                localCopy = ["startedNS": start, "completedNS": try now()]
             }
         }
         switch scope {
@@ -160,7 +191,21 @@ enum SynchronizationBoundaryProbe {
                 ],
             ]
         case "full-only":
-            try sample("file-fullfsync") { fcntl(fd, F_FULLFSYNC) }
+            progress?("call-file-fullfsync")
+            let started = try now()
+            let result = fcntl(fd, F_FULLFSYNC)
+            let errorCode = result == 0 ? 0 : errno
+            let returned = try now()
+            if cloneFirst { try cloneIfRequested() }
+            if let readLocalJournal {
+                journalReads["postReturn"] = try sampleJournal(readLocalJournal)
+            }
+            boundaries.append([
+                "name": "file-fullfsync", "startedNS": started, "completedNS": returned,
+                "result": result, "errorCode": errorCode,
+            ])
+            if !cloneFirst { try cloneIfRequested() }
+            progress?("file-fullfsync-returned")
         case "volume-only":
             try volumeSync()
         default:
@@ -175,7 +220,7 @@ enum SynchronizationBoundaryProbe {
             }
             try volumeSync()
         }
-        let report: [String: Any] = [
+        var report: [String: Any] = [
             "clock": "mach_absolute_time", "mode": mode, "scope": scope,
             "fileHandleStillOpen": true,
             "parentIsSameFilesystem": true, "payloadBytes": contents.count,
@@ -193,12 +238,31 @@ enum SynchronizationBoundaryProbe {
             "noCheckpointsBetweenCalls": true,
             "cacheControl": cacheControl ?? "legacy-four-stage",
         ]
+        if verifiedDirectory != nil {
+            var bytes = [UInt8](repeating: 0, count: 64)
+            var length = bytes.count
+            let status = bytes.withUnsafeMutableBytes {
+                sysctlbyname("kern.bootsessionuuid", $0.baseAddress, &length, nil, 0)
+            }
+            guard status == 0, (2...bytes.count).contains(length), bytes[length - 1] == 0,
+                let boot = UUID(
+                    uuidString: String(decoding: bytes.prefix(length - 1), as: UTF8.self))
+            else { throw ProtocolError.malformed("native probe boot session") }
+            report["boot"] = boot.uuidString
+        }
+        if let localCopy { report["postReturnLocalCopy"] = localCopy }
+        if !journalReads.isEmpty {
+            report["localJournalReads"] = journalReads
+            report["localJournalOrder"] = cloneFirst ? "clone-first" : "read-first"
+        }
         try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
             .write(
                 to: root.appendingPathComponent("SynchronizationBoundaries.json"),
                 options: .withoutOverwriting)
         try checkpoint()
+        progress?("close-test-file")
         try file.close()
+        progress?("test-file-closed")
     }
 
     static func recordRecoveryIfRequested(root: URL, actual: Data, expected: Data) throws {

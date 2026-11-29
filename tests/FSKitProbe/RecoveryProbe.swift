@@ -613,6 +613,7 @@ enum RecoveryProbe {
         /// with "volume" a file in the inner volume, on its own thread. During an outage it
         /// waits in the extension, as an application's read would.
         private func rawRead(_ command: [String: Any]) async -> [String: Any] {
+            let includeDigest = command["sha256"] as? Bool == true
             let offset = command["offset"] as? Int ?? 0
             let length = command["length"] as? Int ?? 4096
             guard offset >= 0, (1...1_048_576).contains(length) else {
@@ -640,11 +641,15 @@ enum RecoveryProbe {
                 let code = errno
                 let ended = RecoveryProbe.now()
                 close(fd)
-                return CommandBox([
+                var result: [String: Any] = [
                     "ok": count >= 0, "count": count, "errno": count >= 0 ? 0 : Int(code),
                     "startNS": began, "endNS": ended,
                     "elapsedMS": RecoveryProbe.milliseconds(began, ended),
-                ])
+                ]
+                if includeDigest, count >= 0 {
+                    result["sha256"] = RecoveryProbe.sha256(Data(buffer.prefix(count)))
+                }
+                return CommandBox(result)
             }.value
         }
 

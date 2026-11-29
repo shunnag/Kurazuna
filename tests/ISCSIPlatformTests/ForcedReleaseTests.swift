@@ -848,3 +848,68 @@ private func onlyThisRecordsMountedBridgeIsAskedToStopReconnecting(_ reply: Iden
     try await f.backend.forceReleaseBridge(identity, descriptor: f.descriptor, bridgeURL: f.bridge)
     #expect(f.state.forcedUnmountCount == 1)
 }
+
+/// What the health monitor's hint read: names and buffer sizes, in order.
+private final class HintReads: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reads: [String] = []
+    var all: [String] { lock.withLock { reads } }
+    func record(_ path: String, _ name: String, _ capacity: Int) {
+        lock.withLock {
+            reads.append("\(URL(fileURLWithPath: path).lastPathComponent) \(name) \(capacity)")
+        }
+    }
+}
+
+/// Between health checks the app reads one attribute of a bridge, with the usual deadline:
+/// the state the extension answers, or unknown when it doesn't answer, in time or at all. A
+/// path that isn't this record's bridge isn't read.
+@Test func theHealthHintIsOneBoundedReadOfTheConnectionState() async throws {
+    let stuck = StuckBridge()
+    defer { stuck.release() }
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        .resolvingSymlinksInPath()
+    let id = UUID()
+    let descriptor = try ConnectionDescriptor(
+        profileID: UUID(), portal: Portal("example.invalid"),
+        initiatorName: "iqn.2026-10.test:hint", targetName: "iqn.2026-10.test:disk",
+        lun: LogicalUnit(0), readOnly: false, isid: [0x80, 1, 2, 3, 4, 5], mountID: id)
+    let bridge = root.appendingPathComponent(id.uuidString, isDirectory: true)
+    let reads = HintReads()
+    func hint(_ reply: @escaping @Sendable () async -> BridgeAttributeRead, at url: URL? = nil)
+        async -> DiskConnectionState?
+    {
+        let backend = SystemAttachmentBackend(
+            root: root, diskImages: DiskImages(run: { _, _, _ in Data() }, fileSize: { _ in 0 }),
+            mountCommand: { _, _, _ in throw ProtocolError.invalidState },
+            readAttribute: { path, name, capacity in
+                reads.record(path, name, capacity)
+                return await reply()
+            })
+        return await backend.connectionStateHint(descriptor, at: url ?? bridge)
+    }
+    for state in DiskConnectionState.allCases {
+        #expect(await hint({ .value(Array(state.encoded)) }) == state)
+    }
+    #expect(await hint({ .failed(ENOATTR) }) == .unknown)
+    #expect(await hint({ .value([0x7F]) }) == .unknown)
+    let started = ContinuousClock.now
+    #expect(
+        await hint({
+            await stuck.bounded(.timedOut, .value(Array(DiskConnectionState.connected.encoded)))
+        })
+            == .unknown)
+    #expect(ContinuousClock.now - started < .seconds(3))
+    let state = ConnectionDescriptor.connectionStateAttributeName
+    #expect(
+        reads.all
+            == Array(
+                repeating: "\(id.uuidString) \(state) 3",
+                count: DiskConnectionState.allCases.count + 3))
+    #expect(await hint({ .value(Array(DiskConnectionState.connected.encoded)) }, at: root) == nil)
+    #expect(
+        await hint(
+            { .value(Array(DiskConnectionState.connected.encoded)) },
+            at: root.appendingPathComponent(UUID().uuidString)) == nil)
+    #expect(reads.all.count == DiskConnectionState.allCases.count + 3)
+}

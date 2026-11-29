@@ -5,7 +5,7 @@ import Testing
 
 @Test func releasePermissionGuidanceNamesKurazuna() {
     let guidance = AppPermissionGuidance(identity: .release)
-    #expect(guidance.enableTitle == "Allow Kurazuna to Connect Disks")
+    #expect(guidance.enableTitle == "The Kurazuna File System Extension Is Off")
     #expect(guidance.installationTitle == "Check the Kurazuna Installation")
     #expect(guidance.launchFailureTitle == "The Kurazuna Extension Couldn’t Be Started")
     #expect(
@@ -17,7 +17,7 @@ import Testing
 
 @Test func developmentPermissionGuidanceSelectsDevelopmentWithoutRenamingTheProtocol() {
     let guidance = AppPermissionGuidance(identity: .development)
-    #expect(guidance.enableTitle == "Allow Kurazuna Development to Connect Disks")
+    #expect(guidance.enableTitle == "The Kurazuna Development File System Extension Is Off")
     #expect(guidance.installationTitle == "Check the Kurazuna Development Installation")
     #expect(guidance.launchFailureTitle == "The Kurazuna Development Extension Couldn’t Be Started")
     #expect(guidance.enableMessage.hasSuffix("then turn on Kurazuna Development."))
@@ -33,7 +33,8 @@ import Testing
 
 @Test @MainActor func thePermissionBannerNamesTheEditionThatOwnsTheExtension() {
     let name = ApplicationIdentity.current.applicationName
-    #expect(AppModel.ExtensionState.disabled.noticeTitle == "Allow \(name) to Connect Disks")
+    #expect(
+        AppModel.ExtensionState.disabled.noticeTitle == "The \(name) File System Extension Is Off")
     #expect(AppModel.ExtensionState.disabled.noticeMessage.hasSuffix("then turn on \(name)."))
     #expect(
         AppModel.ExtensionState.differentCopy.noticeMessage.contains("another copy of \(name)."))

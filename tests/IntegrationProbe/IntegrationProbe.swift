@@ -35,6 +35,19 @@ struct IntegrationProbe {
                 planURL: URL(fileURLWithPath: CommandLine.arguments[2]))
             return
         }
+        if CommandLine.arguments[1] == "--hfs-journal-loopback" {
+            try await HFSJournalProbe.run(planURL: URL(fileURLWithPath: CommandLine.arguments[2]))
+            return
+        }
+        if CommandLine.arguments[1] == "--exfat-mount-reservation" {
+            try await ExFATBlockProbe.checkMountReservation(
+                planURL: URL(fileURLWithPath: CommandLine.arguments[2]))
+            return
+        }
+        if CommandLine.arguments[1] == "--exfat-4kn" {
+            try await ExFATBlockProbe.run(planURL: URL(fileURLWithPath: CommandLine.arguments[2]))
+            return
+        }
         if CommandLine.arguments[1] == "--lio-transfer-limits" {
             try await LIOTransferLimitsProbe.run(
                 planURL: URL(fileURLWithPath: CommandLine.arguments[2]))
@@ -53,6 +66,11 @@ struct IntegrationProbe {
         if CommandLine.arguments[1] == "--write-protection-loopback" {
             try await WriteProtectionProbe.run(
                 portal: CommandLine.arguments[2], credentials: credentials())
+            return
+        }
+        if CommandLine.arguments[1] == "--conflicting-gpt-loopback" {
+            try await WriteProtectionProbe.verifyConflictingGPT(
+                planURL: URL(fileURLWithPath: CommandLine.arguments[2]))
             return
         }
         #if DEBUG

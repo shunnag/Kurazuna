@@ -80,6 +80,54 @@ final class RecoveryBacking: @unchecked Sendable {
         case accept
         case refuse
         case reject(UInt8, UInt8)
+        /// Accept the connection and read the Login request, then close without answering.
+        case dropAfterRequest
+        /// Accept the connection and read the Login request, and never answer it.
+        case silent
+        /// Accept the connection and read the Login request, then answer it as `accept` only
+        /// when `releaseHeldLogins()` is called: LIO holding a reinstating login.
+        case held
+        /// Answer the first Login request, of the security stage, and treat the second and
+        /// final one, of the operational stage, as this outcome: a target that holds or drops
+        /// only the final Login Response.
+        indirect case atFinalStage(Login)
+        /// Take the Login request, then fail its send as a reset connection does: the target
+        /// may have the request although the initiator's send failed.
+        case failSend
+        /// Take the Login request, then fail its send as a failure on the initiator's own side
+        /// does (ENETDOWN): the target keeps the connection open and may still hold the request.
+        case failSendLocally
+        /// Answer the first Login request with a response the initiator refuses (a nonzero
+        /// active version): the login ends after an intermediate response, not a final one.
+        case malformedFirstResponse
+    }
+    /// What crossed the wire, per connection, numbered in the order they were made: Login
+    /// requests, SCSI commands with their task attribute (1 SIMPLE, 2 ORDERED), the status that
+    /// ended each one, and an initiator's reset of its connection.
+    enum Wire: Sendable, Equatable, CustomStringConvertible {
+        case login(Int)
+        case command(Int, UInt8, attribute: UInt8)
+        case status(Int, UInt8, UInt8)
+        case reset(Int)
+
+        var connection: Int {
+            switch self {
+            case .login(let index), .command(let index, _, _), .status(let index, _, _),
+                .reset(let index):
+                index
+            }
+        }
+
+        var description: String {
+            let hex = { (value: UInt8) in "0x" + String(value, radix: 16, uppercase: true) }
+            switch self {
+            case .login: return "login"
+            case .command(_, let opcode, let attribute):
+                return hex(opcode) + (attribute == 2 ? " ORDERED" : attribute == 1 ? "" : " ?")
+            case .status(_, let opcode, let status): return hex(opcode) + " -> " + hex(status)
+            case .reset: return "reset"
+            }
+        }
     }
     enum Fault: Sendable, Equatable {
         /// Close the connection without answering.
@@ -107,6 +155,11 @@ final class RecoveryBacking: @unchecked Sendable {
         /// connections (event 3) with this Time2Wait, each in its own segment, then close the
         /// connection once both were read: a Windows Server target whose service stops.
         case senseThenDropAll(sense: [UInt8], time2Wait: UInt16)
+        /// On Data-Out: take the data into the logical unit's queue without applying it and
+        /// never answer; with `dropping`, then close the connection. The queued write is
+        /// applied only by `completeQueuedWrites()`, which may come after later commands from
+        /// other connections, as tgt applied a terminated session's write.
+        case queue(dropping: Bool)
     }
     enum Phase: Sendable, Equatable { case command, dataOut }
     private struct Trigger {
@@ -129,10 +182,18 @@ final class RecoveryBacking: @unchecked Sendable {
     private var logins: [Login] = []
     private var made: [RecoveryConnection] = []
     private var log: [UInt8] = []
+    private var wireLog: [Wire] = []
+    private var queuedWrites: [(offset: Int, data: Data)] = []
+    private var parked: [RecoveryConnection] = []
+    private var heldLogins: [RecoveryConnection] = []
+    private var headers: [(connection: Int, header: [UInt8])] = []
+    private var transfers: [(UInt8, Range<UInt64>)] = []
     private var accepted = 0
     var lastBlock: UInt64 = 1023
     var blockSize: UInt32 = 512
+    var maximumTransferBlocks: UInt32?
     var writeProtected = false
+    var removable = false
     var deviceType: UInt8 = 0
     var designator: [UInt8]? = RecoveryBacking.naa
     var portalGroupTag: UInt16 = 1
@@ -152,7 +213,18 @@ final class RecoveryBacking: @unchecked Sendable {
 
     var stableMedia: Data { lock.withLock { stable } }
     var commands: [UInt8] { lock.withLock { log } }
+    var wire: [Wire] { lock.withLock { wireLog } }
+    /// What connection `index` carried, as text such as "0x35 ORDERED" or "0x35 -> 0x0".
+    func wire(on index: Int) -> [String] {
+        wire.filter { $0.connection == index }.map(\.description)
+    }
+    /// Writes accepted from a connection that is gone and not yet applied.
+    var queuedWriteCount: Int { lock.withLock { queuedWrites.count } }
+    /// ORDERED commands waiting for the queued writes.
+    var parkedCount: Int { lock.withLock { parked.count } }
     var acceptedLogins: Int { lock.withLock { accepted } }
+    /// Login requests held without an answer (`Login.held`).
+    var heldLoginCount: Int { lock.withLock { heldLogins.count } }
     var connections: [RecoveryConnection] { lock.withLock { made } }
     var resets: Int { lock.withLock { resetCount } }
     /// How many commands, or Data-Out frames, were held without an answer.
@@ -169,10 +241,74 @@ final class RecoveryBacking: @unchecked Sendable {
         }
     }
 
-    func makeConnection() -> RecoveryConnection {
-        let connection = RecoveryConnection(backing: self)
-        lock.withLock { made.append(connection) }
-        return connection
+    /// With `operationTimeout` and `clock`, the connection's receives time out as
+    /// TCPTransport's do (see `RecoveryConnection.receive(maximumLength:waitingForActivity:)`).
+    func makeConnection(operationTimeout: Duration? = nil, clock: SessionClock? = nil)
+        -> RecoveryConnection
+    {
+        lock.withLock {
+            let connection = RecoveryConnection(
+                backing: self, index: made.count, operationTimeout: operationTimeout,
+                clock: clock)
+            made.append(connection)
+            return connection
+        }
+    }
+
+    func note(_ event: Wire) { lock.withLock { wireLog.append(event) } }
+
+    func noteHeader(_ header: [UInt8], on index: Int) {
+        lock.withLock { headers.append((index, header)) }
+    }
+
+    /// The basic header segment of every SCSI Command PDU with this opcode that connection
+    /// `index` carried, as sent: its flags, task attribute and CDB included.
+    func commandHeaders(on index: Int, opcode: UInt8) -> [[UInt8]] {
+        lock.withLock {
+            headers.filter { $0.connection == index && $0.header[32] == opcode }.map(\.header)
+        }
+    }
+
+    func holdLogin(_ connection: RecoveryConnection) {
+        lock.withLock { heldLogins.append(connection) }
+    }
+
+    /// Answers every held Login request, as `Login.accept` would have.
+    func releaseHeldLogins() {
+        let waiting: [RecoveryConnection] = lock.withLock {
+            defer { heldLogins.removeAll() }
+            return heldLogins
+        }
+        for connection in waiting { Task { try? await connection.answerHeldLogin() } }
+    }
+
+    func enqueue(_ data: Data, at offset: Int) {
+        lock.withLock { queuedWrites.append((offset, data)) }
+    }
+
+    /// An ORDERED command is enabled only once every command ahead of it in the logical unit's
+    /// task set has completed, the queued writes included. True when it must wait for them.
+    func park(_ connection: RecoveryConnection) -> Bool {
+        lock.withLock {
+            guard !queuedWrites.isEmpty else { return false }
+            parked.append(connection)
+            return true
+        }
+    }
+
+    /// The backing store finishes the queued writes, in order, into the volatile cache. Then
+    /// the ORDERED commands waiting for them run.
+    func completeQueuedWrites() {
+        let waiting: [RecoveryConnection] = lock.withLock {
+            for write in queuedWrites {
+                cache.replaceSubrange(
+                    write.offset..<(write.offset + write.data.count), with: write.data)
+            }
+            queuedWrites.removeAll()
+            defer { parked.removeAll() }
+            return parked
+        }
+        for connection in waiting { Task { try? await connection.runParked() } }
     }
 
     func nextLogin() -> Login {
@@ -185,6 +321,19 @@ final class RecoveryBacking: @unchecked Sendable {
     func noteLogin() { lock.withLock { accepted += 1 } }
 
     func record(_ opcode: UInt8) { lock.withLock { log.append(opcode) } }
+
+    var transferLimit: UInt32? { lock.withLock { maximumTransferBlocks } }
+
+    func permitsTransfer(_ opcode: UInt8, lba: UInt64, blocks: UInt32) -> Bool {
+        lock.withLock {
+            transfers.append((opcode, lba..<(lba + UInt64(blocks))))
+            return maximumTransferBlocks.map { $0 == 0 || blocks <= $0 } ?? true
+        }
+    }
+
+    func transferRanges(for opcode: UInt8) -> [Range<UInt64>] {
+        lock.withLock { transfers.filter { $0.0 == opcode }.map(\.1) }
+    }
 
     func fault(for opcode: UInt8, phase: Phase) -> Fault? {
         lock.withLock {
@@ -226,8 +375,10 @@ final class RecoveryBacking: @unchecked Sendable {
 
     func synchronize() { lock.withLock { stable = cache } }
 
-    var geometry: (lastBlock: UInt64, blockSize: UInt32, protected: Bool, type: UInt8) {
-        lock.withLock { (lastBlock, blockSize, writeProtected, deviceType) }
+    var geometry:
+        (lastBlock: UInt64, blockSize: UInt32, protected: Bool, type: UInt8, removable: Bool)
+    {
+        lock.withLock { (lastBlock, blockSize, writeProtected, deviceType, removable) }
     }
     var names: [UInt8]? { lock.withLock { designator } }
     var group: UInt16 { lock.withLock { portalGroupTag } }
@@ -246,7 +397,13 @@ final class RecoveryBacking: @unchecked Sendable {
 /// One TCP connection to `RecoveryBacking`: a minimal ERL 0 target for one logical unit.
 actor RecoveryConnection: ConnectableByteTransport {
     private let backing: RecoveryBacking
+    let index: Int
     private var queue: [Data] = []
+    /// The opcode of each task, to label its status in the wire log.
+    private var tasks: [UInt32: UInt8] = [:]
+    /// An ORDERED command waiting in the logical unit for the queued writes.
+    private var parkedCommand: [UInt8]?
+    private var pausedResponse: UInt8?
     private var waiter: CheckedContinuation<Void, Never>?
     private var login: RecoveryBacking.Login = .accept
     private var loginStep = 0
@@ -257,9 +414,31 @@ actor RecoveryConnection: ConnectableByteTransport {
     /// The connection ends once everything queued was read.
     private var closesWhenDrained = false
     private(set) var isClosed = false
+    private var wasReset = false
     private(set) var heartbeatsIgnored = 0
+    /// The initiator's answers to `ping()`.
+    private(set) var pingReplies = 0
+    /// Receives that ended at `operationTimeout`.
+    private(set) var transportTimeouts = 0
+    /// The Login requests this connection took, of either stage.
+    private(set) var loginRequests = 0
+    /// The transport's operation timeout this connection enforces, if any.
+    let operationTimeout: Duration?
+    private let clock: SessionClock?
+    private var receiveTimer: UUID?
+    private var receiveExpired = false
+    private var heldLogin: [UInt8]?
+    static let pingTransferTag: UInt32 = 0x5049_4E47
 
-    init(backing: RecoveryBacking) { self.backing = backing }
+    init(
+        backing: RecoveryBacking, index: Int, operationTimeout: Duration? = nil,
+        clock: SessionClock? = nil
+    ) {
+        self.backing = backing
+        self.index = index
+        self.operationTimeout = operationTimeout
+        self.clock = clock
+    }
 
     func connect() async throws {
         login = backing.nextLogin()
@@ -305,8 +484,67 @@ actor RecoveryConnection: ConnectableByteTransport {
         waiter = nil
     }
 
+    var isResponsePaused: Bool {
+        guard let pausedResponse, let first = queue.first?.first else { return false }
+        return first & 0x3F == pausedResponse
+    }
+
+    func pauseResponses(matching opcode: UInt8?) {
+        pausedResponse = opcode
+        waiter?.resume()
+        waiter = nil
+    }
+
+    /// Sends a NOP-In that asks for an answer, as a target checking the connection does
+    /// (RFC 7143 §11.19). It carries no status, so StatSN does not advance.
+    func ping() throws {
+        var header = base(opcode: 0x20, tag: UInt32.max, exp: expected)
+        header.put(Self.pingTransferTag, at: 20)
+        queue.append(try PDU(header: header).encoded())
+        waiter?.resume()
+        waiter = nil
+    }
+
+    /// As TCPTransport: with an operation timeout, a receive that isn't waiting for activity
+    /// at a frame boundary fails after it, and the connection is given up.
+    func receive(maximumLength: Int, waitingForActivity: Bool) async throws -> Data {
+        guard !waitingForActivity, let operationTimeout, let clock else {
+            return try await receive(maximumLength: maximumLength)
+        }
+        let token = UUID()
+        receiveTimer = token
+        let deadline = clock.now.advanced(by: operationTimeout)
+        let timer = Task { [weak self] in
+            do { try await clock.sleep(until: deadline) } catch { return }
+            await self?.expireReceive(token)
+        }
+        defer {
+            receiveTimer = nil
+            timer.cancel()
+        }
+        let data = try await receive(maximumLength: maximumLength)
+        // Data that came after the deadline would have found the receive failed already.
+        guard clock.now < deadline else {
+            expireReceive(token)
+            throw ProtocolError.timedOut
+        }
+        return data
+    }
+
+    private func expireReceive(_ token: UUID) {
+        guard receiveTimer == token else { return }
+        transportTimeouts += 1
+        receiveExpired = true
+        isClosed = true
+        waiter?.resume()
+        waiter = nil
+    }
+
     func receive(maximumLength: Int) async throws -> Data {
-        while queue.isEmpty && !isClosed { await withCheckedContinuation { waiter = $0 } }
+        while (queue.isEmpty || isResponsePaused) && !isClosed {
+            await withCheckedContinuation { waiter = $0 }
+        }
+        if receiveExpired { throw ProtocolError.timedOut }
         guard !isClosed, !queue.isEmpty else { throw ProtocolError.connectionClosed }
         let data = Data(queue[0].prefix(maximumLength))
         queue[0].removeFirst(data.count)
@@ -321,8 +559,44 @@ actor RecoveryConnection: ConnectableByteTransport {
         waiter = nil
     }
 
-    private func answerLogin(_ bytes: [UInt8]) throws {
-        if case .reject(let statusClass, let detail) = login {
+    /// The initiator gives up the connection: whatever it had not sent is discarded.
+    func reset() {
+        if !wasReset { backing.note(.reset(index)) }
+        wasReset = true
+        close()
+    }
+
+    /// Answers the Login request that `Login.held` kept, and later ones, as `accept` would.
+    func answerHeldLogin() throws {
+        guard let bytes = heldLogin, !isClosed else { return }
+        heldLogin = nil
+        login = .accept
+        try answerLogin(bytes, noting: false)
+        waiter?.resume()
+        waiter = nil
+    }
+
+    private func answerLogin(_ bytes: [UInt8], noting: Bool = true) throws {
+        if loginStep == 0, noting { backing.note(.login(index)) }
+        if noting { loginRequests += 1 }
+        var outcome = login
+        if case .atFinalStage(let final) = login { outcome = loginStep == 0 ? .accept : final }
+        switch outcome {
+        case .dropAfterRequest:
+            drop()
+            return
+        case .silent: return
+        case .held:
+            heldLogin = bytes
+            backing.holdLogin(self)
+            return
+        case .failSend:
+            drop()
+            throw NWError.posix(.ECONNRESET)
+        case .failSendLocally: throw NWError.posix(.ENETDOWN)
+        case .accept, .refuse, .reject, .atFinalStage, .malformedFirstResponse: break
+        }
+        if case .reject(let statusClass, let detail) = outcome {
             var header = [UInt8](repeating: 0, count: 48)
             header[0] = 0x23
             header.replaceSubrange(8..<14, with: bytes[8..<14])
@@ -341,6 +615,9 @@ actor RecoveryConnection: ConnectableByteTransport {
             entries.append(.init("TargetPortalGroupTag", String(backing.group)))
             responses[0] = try PDU(header: original.header, data: TextParameters(entries).encoded())
                 .encoded()
+            if outcome == .malformedFirstResponse {
+                responses[0][responses[0].startIndex + 3] = 1
+            }
         } else {
             backing.noteLogin()
         }
@@ -354,8 +631,11 @@ actor RecoveryConnection: ConnectableByteTransport {
         let exp = bytes.uint32(at: 24) &+ 1
         expected = exp
         backing.record(cdb[0])
+        backing.note(.command(index, cdb[0], attribute: bytes[1] & 7))
+        backing.noteHeader(Array(bytes[0..<48]), on: index)
+        tasks[tag] = cdb[0]
         switch backing.fault(for: cdb[0], phase: .command) {
-        case .drop?, .restart?:
+        case .drop?, .restart?, .queue(dropping: true)?:
             drop()
             return
         case .deferred?:
@@ -363,7 +643,7 @@ actor RecoveryConnection: ConnectableByteTransport {
                 opcode: 0x21, tag: tag, exp: exp,
                 data: Data([0, 8, 0x73, 3, 0x0C, 0, 0, 0, 0, 0]), status: 2)
             return
-        case .hold?: return
+        case .hold?, .queue(dropping: false)?: return
         case .status(let status, let key, let asc)?:
             let sense = status == 2 ? Data([0, 8, 0x72, key, asc, 0, 0, 0, 0, 0]) : Data()
             try respond(opcode: 0x21, tag: tag, exp: exp, data: sense, status: status)
@@ -401,12 +681,42 @@ actor RecoveryConnection: ConnectableByteTransport {
             try checkCondition(tag, exp, key: 2, asc: 4)
             return
         }
+        if [UInt8(0x28), 0x2A, 0x88, 0x8A].contains(cdb[0]) {
+            let ten = cdb[0] == 0x28 || cdb[0] == 0x2A
+            let lba = ten ? UInt64(cdb.uint32(at: 2)) : cdb.uint64(at: 2)
+            let blocks = ten ? UInt32(cdb.uint16(at: 7)) : cdb.uint32(at: 10)
+            guard backing.permitsTransfer(cdb[0], lba: lba, blocks: blocks) else {
+                try checkCondition(tag, exp, key: 5, asc: 0x24)
+                return
+            }
+        }
+        if bytes[1] & 7 == 2, backing.park(self) {
+            parkedCommand = bytes
+            return
+        }
+        try run(bytes)
+    }
+
+    /// Runs the ORDERED command that waited for the queued writes.
+    func runParked() throws {
+        guard let bytes = parkedCommand, !isClosed else { return }
+        parkedCommand = nil
+        try run(bytes)
+        waiter?.resume()
+        waiter = nil
+    }
+
+    private func run(_ bytes: [UInt8]) throws {
+        let cdb = Array(bytes[32..<48])
+        let tag = bytes.uint32(at: 16)
+        let exp = bytes.uint32(at: 24) &+ 1
         let geometry = backing.geometry
         let blockSize = Int(geometry.blockSize)
         switch cdb[0] {
         case 0x12 where cdb[1] & 1 == 0:
             var inquiry = [UInt8](repeating: 0, count: 36)
             inquiry[0] = geometry.type
+            inquiry[1] = geometry.removable ? 0x80 : 0
             inquiry[2] = 6
             inquiry[3] = 2
             inquiry[4] = 31
@@ -421,6 +731,16 @@ actor RecoveryConnection: ConnectableByteTransport {
                 return
             }
             let page = [0, 0x83, UInt8(names.count >> 8), UInt8(names.count & 255)] + names
+            try respond(data: Data(page), allocation: UInt32(cdb.uint16(at: 3)), tag, exp)
+        case 0x12 where cdb[2] == 0xB0:
+            guard let limit = backing.transferLimit else {
+                try checkCondition(tag, exp, key: 5, asc: 0x24)
+                return
+            }
+            var page = [UInt8](repeating: 0, count: 64)
+            page[1] = 0xB0
+            page[3] = 60
+            page.put(limit, at: 8)
             try respond(data: Data(page), allocation: UInt32(cdb.uint16(at: 3)), tag, exp)
         case 0x9E:
             var capacity = [UInt8](repeating: 0, count: 32)
@@ -452,18 +772,22 @@ actor RecoveryConnection: ConnectableByteTransport {
     private func dataOut(_ bytes: [UInt8]) throws {
         guard let pending = pendingWrite else { throw ProtocolError.invalidState }
         let cdb = pending.cdb
+        let lba = cdb[0] == 0x2A ? UInt64(cdb.uint32(at: 2)) : cdb.uint64(at: 2)
+        let offset = Int(lba) * Int(backing.geometry.blockSize) + Int(bytes.uint32(at: 40))
+        let length = Int(UInt32(bytes[5]) << 16 | UInt32(bytes[6]) << 8 | UInt32(bytes[7]))
         switch backing.fault(for: cdb[0], phase: .dataOut) {
         case .drop?, .restart?:
             drop()
             return
         case .hold?: return
+        case .queue(let dropping)?:
+            backing.enqueue(Data(bytes[48..<(48 + length)]), at: offset)
+            if dropping { drop() }
+            return
         case .reset?, .deferred?, .status?, .attentions?, .statusThenLogoutRequest?, .sense?,
             .senseThenDropAll?, nil:
             break
         }
-        let lba = cdb[0] == 0x2A ? UInt64(cdb.uint32(at: 2)) : cdb.uint64(at: 2)
-        let offset = Int(lba) * Int(backing.geometry.blockSize) + Int(bytes.uint32(at: 40))
-        let length = Int(UInt32(bytes[5]) << 16 | UInt32(bytes[6]) << 8 | UInt32(bytes[7]))
         backing.write(Data(bytes[48..<(48 + length)]), at: offset)
         if bytes[1] & 0x80 != 0 {
             pendingWrite = nil
@@ -473,7 +797,10 @@ actor RecoveryConnection: ConnectableByteTransport {
 
     private func heartbeat(_ bytes: [UInt8]) throws {
         let tag = bytes.uint32(at: 16)
-        guard tag != UInt32.max else { return }
+        guard tag != UInt32.max else {
+            if bytes.uint32(at: 20) == Self.pingTransferTag { pingReplies += 1 }
+            return
+        }
         guard backing.heartbeats else {
             heartbeatsIgnored += 1
             return
@@ -490,6 +817,7 @@ actor RecoveryConnection: ConnectableByteTransport {
     private func respondEndingSession(tag: UInt32, exp: UInt32, sense: [UInt8]) throws {
         var status = base(opcode: 0x21, tag: tag, exp: exp)
         status[3] = 2
+        backing.note(.status(index, tasks[tag] ?? 0, 2))
         let data = Data([0, UInt8(sense.count)] + sense)
         let answer = try PDU(header: status, data: data).encoded()
         stat += 1
@@ -520,6 +848,7 @@ actor RecoveryConnection: ConnectableByteTransport {
 
     private func respond(data: Data, allocation: UInt32, _ tag: UInt32, _ exp: UInt32) throws {
         let sent = data.prefix(Int(allocation))
+        backing.note(.status(index, tasks[tag] ?? 0, 0))
         var bytes = base(opcode: 0x25, tag: tag, exp: exp)
         bytes[1] = sent.count < allocation ? 0x83 : 0x81
         bytes.put(allocation - UInt32(sent.count), at: 44)
@@ -532,6 +861,7 @@ actor RecoveryConnection: ConnectableByteTransport {
     ) throws {
         var bytes = base(opcode: opcode, tag: tag, exp: exp)
         bytes[3] = status
+        if opcode == 0x21 { backing.note(.status(index, tasks[tag] ?? 0, status)) }
         queue.append(try PDU(header: bytes, data: data).encoded())
         stat += 1
     }
@@ -544,15 +874,25 @@ struct RecoveryFixture {
     let recovering: RecoveringSession
     let disk: RemoteDisk
     let first: RecoveryConnection
+    /// The clock of later sessions and of the connector, when given (see `init`).
+    let laterSessionTime: ManualSessionTime?
 
     /// Every reconnection begins with the negotiated DefaultTime2Wait of two seconds.
     static let initialDelay = Duration.seconds(2)
 
+    /// - Parameters:
+    ///   - laterSessionTime: The clock of every session after the first, and of the connector's
+    ///     deadlines, instead of real time. Their connections then also time out receives as
+    ///     TCPTransport does, after the connector's operation timeout on this clock.
+    ///   - connect: Replaces the connector, for a recovery that logs in some other way.
     init(
         window: Duration = SessionRecovery.defaultRecoveryWindow, expectsPortalGroup: Bool = false,
-        sessionTime: ManualSessionTime? = nil, backing: RecoveryBacking = RecoveryBacking()
+        sessionTime: ManualSessionTime? = nil, laterSessionTime: ManualSessionTime? = nil,
+        backing: RecoveryBacking = RecoveryBacking(), maximumTransferBlocks: UInt32 = 2,
+        connect: (@Sendable (_ timeout: Duration) async throws -> ISCSISession)? = nil
     ) async throws {
         self.backing = backing
+        self.laterSessionTime = laterSessionTime
         let first = backing.makeConnection()
         self.first = first
         try await first.connect()
@@ -566,25 +906,37 @@ struct RecoveryFixture {
         try await session.login()
         let lun = try LogicalUnit(0)
         let information = try await DiskProbe.diskInformation(session: session, lun: lun)
+        let limits =
+            backing.transferLimit != nil
+            ? try await DiskProbe.blockLimits(session: session, lun: lun) : nil
         let designator = try await DiskProbe.logicalUnitDesignator(session: session, lun: lun)
         let time = ManualRecoveryTime()
         self.time = time
         let portal = try Portal("recovery.local")
         let address = TargetAddress(portal: portal, portalGroupTag: expectsPortalGroup ? 1 : nil)
+        let laterClock = laterSessionTime?.source
         recovering = try await RecoveringSession.recovering(
             session: session, lun: lun,
             fingerprint: LogicalUnitFingerprint(information: information, designator: designator),
             recoveryWindow: window, clock: time.clock,
-            connect: { timeout in
-                try await SessionConnector.connect(
-                    addresses: [address], configuration: login, timeout: timeout,
-                    clock: .continuous, factory: { _, _ in backing.makeConnection() }
-                ).session
-            })
+            connect: connect
+                ?? { timeout in
+                    try await SessionConnector.connect(
+                        addresses: [address], configuration: login, timeout: timeout,
+                        clock: laterClock ?? .continuous,
+                        factory: { _, seconds in
+                            backing.makeConnection(
+                                operationTimeout: laterClock.map { _ in .seconds(seconds) },
+                                clock: laterClock)
+                        }
+                    ).session
+                })
         // Opened as `LUNVolumeFactory` opens it. Retries of unexecuted commands count the
         // connection's clock, here the manual one, so time spent reconnecting counts there too.
         disk = RemoteDisk(
-            connection: recovering, readOnly: false, maximumTransferBlocks: 2, diagnostics: nil)
+            connection: recovering, readOnly: false,
+            maximumTransferBlocks: limits?.maximumTransferBlocks ?? maximumTransferBlocks,
+            diagnostics: nil)
     }
 
     /// Waits for the recovery task to sleep before its next login attempt, then wakes it.
@@ -607,6 +959,13 @@ struct RecoveryFixture {
         let next = try #require(time.deadlines.first { $0 > now })
         time.advance(by: next - now)
         return next - now
+    }
+
+    /// Advances the recovery clock and, when given, the later sessions' clock together, waking
+    /// the timers of both.
+    func advance(by duration: Duration) {
+        laterSessionTime?.advance(by: duration, wakeTimers: true)
+        time.advance(by: duration)
     }
 
     func waitForBlockedCommands(_ count: Int = 1) async throws {

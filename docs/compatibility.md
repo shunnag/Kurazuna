@@ -2,6 +2,12 @@
 
 Kurazuna uses FSKit to expose a LUN as a fixed-length disk image. macOS attaches that image and mounts its partitions using its own file-system drivers. One host must have exclusive access to a writable disk.
 
+## Beta 2 (build 360)
+
+Beta 2 requires macOS 27.2.1 or later on a Mac with Apple silicon. Kurazuna can write to a disk with 4K sectors only when the disk uses a GUID partition map and every volume is APFS or ExFAT. A disk that also has an EFI system partition can be written to; the EFI system partition isn’t mounted. Other disks with 4K sectors can be connected only read-only (choose Connect Read-Only from the Connect menu). On APFS and ExFAT disks with 4K sectors, writing to a file and an ordinary sync (`fsync`) can appear to succeed even when the server refuses the write. An app learns that the save failed only when it asks for a full sync to the disk (`F_FULLFSYNC`). In beta 2, erasing, partitioning or initializing a disk with 4K sectors through Kurazuna isn’t supported.
+
+See [Kurazuna 1.0 beta 2 known limitations and recommendations](known-limitations-beta2.md) for the limitations and recommendations of beta 2 and for what to do when Kurazuna stops writing to a disk. The behavior on that page was checked only with tgt and LIO, two iSCSI targets for Linux, on macOS 27.2.1 and macOS 27.3 beta 2, with one run per condition. Testing used pre-release builds, and the final checks used the beta 2 release build itself. Some conditions were checked only with pre-release builds, on only one of the macOS versions or with only one of the targets. The behavior on that page hasn’t been checked with commercial NAS devices, Windows Server or other iSCSI targets.
+
 ## Beta 1 (build 203)
 
 We used Sparkle’s update client to install the signed ZIP over an isolated prior-version test app. After the update, the host app, FSKit extension and Sparkle framework matched the notarized distribution. We installed the updated app in the normal location and used its extension to connect an APFS disk with CHAP, write and flush data, eject it normally, and recover the written file and marker from a target snapshot. Build 202 predates the updater and requires a one-time manual replacement.

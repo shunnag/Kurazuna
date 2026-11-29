@@ -1,4 +1,5 @@
 module ISCSIPlatformNative {
     header "DiskArbitrationStatus.h"
+    header "NativeSCSIMethods.h"
     export *
 }

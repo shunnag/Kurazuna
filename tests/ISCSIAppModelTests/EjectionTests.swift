@@ -1,11 +1,11 @@
 import AppKit
 import Foundation
 import ISCSICore
-import ISCSIPlatform
 import Security
 import Testing
 
 @testable import ISCSIAppModel
+@testable import ISCSIPlatform
 
 @Test(arguments: [Int(errSecInteractionNotAllowed), Int(errSecMissingEntitlement), -50])
 @MainActor private func metadataCleanupIssuesNeverDescribeSavedPasswordsOrConnectedDisks(
@@ -82,6 +82,10 @@ private actor EjectionBackend: AttachmentBackend {
     private var inventoryFailure = false
     private var unknownBridge = false
     private(set) var metadataRemovalAttempts: [UUID] = []
+    private(set) var inspections = 0
+    private(set) var hints = 0
+    private var hintsUnavailable = false
+    func withholdHints() { hintsUnavailable = true }
 
     init(observations: [UUID: AttachmentInspection], failure: EjectionFailure, stage: EjectionStage)
     {
@@ -118,8 +122,20 @@ private actor EjectionBackend: AttachmentBackend {
         -> AttachmentInspection
     {
         let id = try #require(descriptor.mountID)
+        inspections += 1
         if let error = inspectionFailures[id] { throw error }
         return observations[id] ?? AttachmentInspection(ownership: .absent, attachment: nil)
+    }
+    /// As the extension answers its connection-state attribute: a bridge that can't be
+    /// inspected doesn't answer it either. Without hints, as a backend with no cheaper check
+    /// than an inspection.
+    func connectionStateHint(_ descriptor: ConnectionDescriptor, at bridgeURL: URL)
+        -> DiskConnectionState?
+    {
+        hints += 1
+        if hintsUnavailable { return nil }
+        guard let id = descriptor.mountID, inspectionFailures[id] == nil else { return .unknown }
+        return observations[id]?.connectionState ?? .unknown
     }
     func detachImage(_ attachment: DiskAttachment, descriptor: ConnectionDescriptor, bridgeURL: URL)
         throws
@@ -329,7 +345,11 @@ private final class FollowUpDelays: @unchecked Sendable {
     _ failure: EjectionFailure, stage: EjectionStage = .detach, volumeNames: Bool = true,
     memoryConfiguration: Bool = false, journal armed: ArmedJournal? = nil,
     clock: OfferClock = OfferClock(), waits: OfferWaits? = nil,
-    signals: UnlockSignals = UnlockSignals(), delays: FollowUpDelays = FollowUpDelays()
+    signals: UnlockSignals = UnlockSignals(), delays: FollowUpDelays = FollowUpDelays(),
+    healthDelay: @escaping @Sendable (Duration) async throws -> Void = {
+        try await Task.sleep(for: $0)
+    },
+    readOnly: Bool = false, attention: @escaping @MainActor () -> Void = {}
 ) async throws
     -> (AppModel, EjectionBackend, MemoryAttachmentJournal)
 {
@@ -342,7 +362,7 @@ private final class FollowUpDelays: @unchecked Sendable {
         let descriptor = try ConnectionDescriptor(
             profileID: server.id, portal: server.portal, initiatorName: identity.name,
             targetName: "iqn.2026-10.test:disk-\(index)", lun: LogicalUnit(UInt16(index)),
-            readOnly: false, isid: identity.seed, mountID: id)
+            readOnly: readOnly, isid: identity.seed, mountID: id)
         entries.append(
             try AttachmentJournalEntry(
                 id: id, descriptor: descriptor,
@@ -374,14 +394,16 @@ private final class FollowUpDelays: @unchecked Sendable {
             sessionFactory: { _, _, _ in throw ProtocolError.invalidState },
             extensionCheck: { .ready }, waitUntil: { try await waits.wait(until: $0) },
             unlockNotifications: signals.screen, activationNotifications: signals.application,
-            retryDelay: { try await delays.wait($0) })
+            retryDelay: { try await delays.wait($0) }, connectionHealthDelay: healthDelay,
+            connectionHealthClock: { clock.now }, requestDiskAttention: attention)
     } else {
         model = AppModel(
             coordinator: coordinator, configuration: configuration, credentials: NoCredentials(),
             sessionFactory: { _, _, _ in throw ProtocolError.invalidState },
             extensionCheck: { .ready }, unlockNotifications: signals.screen,
             activationNotifications: signals.application,
-            retryDelay: { try await delays.wait($0) })
+            retryDelay: { try await delays.wait($0) }, connectionHealthDelay: healthDelay,
+            connectionHealthClock: { clock.now }, requestDiskAttention: attention)
     }
     model.document = document
     model.attached = await coordinator.disks
@@ -469,6 +491,82 @@ private final class FollowUpDelays: @unchecked Sendable {
     #expect(await backend.unmountAttempts == [disk.id])
     #expect(await backend.forceAttempts.isEmpty)
     #expect(await backend.forceObservations.isEmpty)
+}
+
+/// Only the store of a build with the native SCSI route refuses removal this way; the ordinary
+/// product never retains a reservation. The model keeps nothing of its own: the state
+/// never blocks an update while no disk is connected, and clears once removal succeeds.
+@Test @MainActor private func aRetainedImageWriteReservationNeverOutlivesItsStoresRefusal()
+    async throws
+{
+    let (model, backend, journal) = try await fixture(
+        .command, stage: .unmount, memoryConfiguration: true)
+    await model.load()
+    await backend.allowEjection()
+    let archive = try #require(model.attached.first { $0.displayName == "Archive" })
+    model.eject(archive)
+    try await waitForOperation(model)
+    await backend.failMetadataRemoval(NativeWriteAdmissionError.imageWriterReserved)
+    let disk = try #require(model.attached.first { $0.displayName == "Work" })
+    model.eject(disk)
+    try await waitForOperation(model)
+
+    let message = try #require(model.issue?.message)
+    #expect(message.contains("write access blocked"))
+    #expect(message.contains("storage administrator"))
+    #expect(!message.contains("Check Connections"))
+    #expect(model.connectionRecoveryNotice.message == message)
+    #expect(model.quitWarning.message == message)
+    #expect(!model.lockedResourceCleanupPending && !model.canConnect)
+    // Nothing is connected, so an update can install and quitting for it needs no disk check.
+    #expect(model.canInstallSoftwareUpdate && !model.softwareUpdateNeedsDiskCheck)
+    model.issue = nil
+    model.checkConnections()
+    try await waitForOperation(model)
+    #expect(model.connectionRecoveryNotice.message == message)
+    #expect(journal.load().map(\.id) == [disk.id])
+    #expect(model.canInstallSoftwareUpdate)
+
+    await backend.allowMetadataRemoval()
+    model.checkConnections()
+    try await waitForOperation(model)
+    #expect(model.recoveryComplete && !model.connectionStatusNeedsAttention)
+    #expect(!model.requiresReadOnlyRecovery && model.attached.isEmpty)
+    #expect(journal.load().isEmpty)
+    #expect(model.canConnect && model.canInstallSoftwareUpdate)
+}
+
+/// Connection information left by disks proven disconnected never holds back an update, which
+/// can't affect it and may be what removes it. A connected disk or an unknown bridge still do.
+@Test(arguments: [Int(errSecInteractionNotAllowed), Int(errSecMissingEntitlement), -50])
+@MainActor private func disconnectedDisksWithRemainingConnectionInformationAllowUpdates(
+    _ status: Int
+) async throws {
+    let (model, backend, _) = try await fixture(
+        .command, stage: .unmount, memoryConfiguration: true)
+    await model.load()
+    await backend.allowEjection()
+    #expect(model.canInstallSoftwareUpdate == false)
+    await backend.failMetadataRemoval(NSError(domain: NSOSStatusErrorDomain, code: status))
+    let work = try #require(model.attached.first { $0.displayName == "Work" })
+    model.eject(work)
+    try await waitForOperation(model)
+    model.issue = nil
+    // Archive is still connected.
+    #expect(model.resourceCleanupOnly && model.connectionStatusNeedsAttention)
+    #expect(!model.canInstallSoftwareUpdate && model.softwareUpdateNeedsDiskCheck)
+    let archive = try #require(model.attached.first { $0.displayName == "Archive" })
+    model.eject(archive)
+    try await waitForOperation(model)
+    model.issue = nil
+    #expect(model.attached.count == 2)
+    #expect(model.attached.allSatisfy { $0.resourceCleanupError != nil })
+    #expect(model.canInstallSoftwareUpdate && !model.softwareUpdateNeedsDiskCheck)
+    await backend.showUnknownBridge(true)
+    model.checkConnections()
+    try await waitForOperation(model)
+    model.issue = nil
+    #expect(!model.canInstallSoftwareUpdate && model.softwareUpdateNeedsDiskCheck)
 }
 
 @Test(arguments: [Int(errSecInteractionNotAllowed), Int(errSecMissingEntitlement), -50])
@@ -1397,8 +1495,37 @@ private struct LostEjectionCase: Sendable {
     #expect(!disk.hasNoMountedVolumes)
 }
 
+@Test(arguments: [false, true])
+@MainActor private func aNativeDiskIssueDoesNotClaimTheServerDisconnected(interrupted: Bool)
+    async throws
+{
+    let (model, _, _) = try await fixture(.busy)
+    let disk = try #require(model.attached.first)
+    let medium = try NativeSCSIMedia(
+        registryID: 101,
+        properties: [
+            "BSD Name": "disk9", "Whole": true, "Writable": true, "Size": 512 * 1_048_576,
+            "Preferred Block Size": 4096,
+        ])
+    let binding = NativeSCSIReleaseIdentity(
+        controller: "dev.test.controller", connection: disk.id, medium: medium,
+        topology: NativeUnmountTopology(physical: "disk9", stores: [:], containers: [:]),
+        members: [medium.device: medium.registryID])
+    let request = ForceEjectionRequest(
+        id: UUID(), diskID: disk.id, displayName: "Work", reportsLostConnection: interrupted,
+        descriptor: disk.descriptor, bridgeURL: disk.bridgeURL, release: .init(native: binding))
+    let expected =
+        interrupted
+        ? String(
+            localized:
+                "The disk is unavailable. If you force eject it, any unsaved changes will be lost."
+        )
+        : String(localized: "Unsaved changes on this disk may be lost.")
+    #expect(model.forceEjectionMessage(request) == expected)
+}
+
 @Test(arguments: [EjectionFailure.busy, .command], [DiskConnectionState.connected, .interrupted])
-@MainActor private func theForceConfirmationExplainsALostConnectionOnlyWhenOneIsObserved(
+@MainActor private func theForceConfirmationDescribesDiskAvailabilityAfterAnEjectionFailure(
     _ failure: EjectionFailure, _ state: DiskConnectionState
 ) async throws {
     let (model, backend, journal) = try await fixture(failure)
@@ -1419,7 +1546,7 @@ private struct LostEjectionCase: Sendable {
                 ? String(localized: "Unsaved changes on this disk may be lost.")
                 : String(
                     localized:
-                        "The connection to the server was lost. Changes that haven’t been saved to the disk will be lost."
+                        "The disk is unavailable. If you force eject it, any unsaved changes will be lost."
                 )))
     #expect(await backend.forceAttempts.isEmpty)
     model.forceEject(request)
@@ -1578,6 +1705,50 @@ private struct LostEjectionCase: Sendable {
     model.attached.first { $0.id == id }.map(model.offersForceEjection) == true
 }
 
+@Test @MainActor private func connectedDisksKeepOneHealthMonitorWithoutAWindow() async throws {
+    let ticks = FollowUpDelays()
+    let (model, backend, journal) = try await fixture(.busy, healthDelay: ticks.wait)
+    let disk = try #require(model.attached.first { $0.displayName == "Work" })
+    try await eventually { ticks.pending == 1 }
+    await model.refreshConnectionHealth()
+    await model.refreshConnectionHealth()
+    #expect(ticks.requested.count == 1)
+
+    await backend.failInspection(POSIXError(.ENXIO), for: disk.id)
+    ticks.release()
+    try await eventually { offered(model, disk.id) && ticks.pending == 1 }
+    #expect(model.attached.first { $0.id == disk.id }?.verificationFailed == true)
+    #expect(ticks.requested.count == 2)
+    #expect(model.forceEjectionRequest == nil && journal.load().count == 2)
+    #expect(await backend.forceAttempts.isEmpty)
+    model.prepareForceEjection(disk.id)
+    try await waitForOperation(model)
+    let request = try #require(model.forceEjectionRequest)
+    #expect(request.reportsLostConnection)
+    model.forceEject(request)
+    try await waitForOperation(model)
+    #expect(await backend.forceAttempts == [disk.id])
+    #expect(model.attached.count == 1 && ticks.pending == 1 && ticks.cancellations == 0)
+    await backend.allowEjection()
+    #expect(await model.ejectAll())
+    try await eventually { ticks.pending == 0 && ticks.cancellations == 1 }
+    #expect(model.attached.isEmpty && journal.load().isEmpty)
+}
+
+@Test @MainActor private func aSleepingHealthMonitorReleasesItsModel() async throws {
+    let ticks = FollowUpDelays()
+    weak var reference: AppModel?
+    do {
+        let (model, _, _) = try await fixture(.busy, healthDelay: ticks.wait)
+        reference = model
+        try await eventually { ticks.pending == 1 }
+        ticks.release()
+        try await eventually { ticks.requested.count == 2 && ticks.pending == 1 }
+        #expect(reference != nil && !model.attached.isEmpty)
+    }
+    try await eventually { reference == nil && ticks.pending == 0 && ticks.cancellations == 1 }
+}
+
 @Test @MainActor private func aReconnectingDiskIsOfferedForceEjectionWhenItsDelayEnds()
     async throws
 {
@@ -1669,4 +1840,296 @@ private struct LostEjectionCase: Sendable {
     await model.refreshConnectionHealth()
     try await eventually { waits.pending == 1 }
     #expect(waits.deadlines.count == 2 && waits.deadlines[1] > waits.deadlines[0])
+}
+
+// MARK: A disk whose writes stopped
+
+private let unsavedChangesWarning = String(
+    localized:
+        "A file you were saving may be empty or contain only some of your changes. Save a copy of any open files to another disk before ejecting this one."
+)
+private let interruptedEjectionMessage = String(
+    localized:
+        "The connection was interrupted, and recent changes may not have been saved. Check the disk in Disk Utility, then try ejecting it again."
+)
+
+/// The monitor wakes every few seconds while a disk is checked between full checks, in the
+/// foreground and in the background, and may wake up to a second late; otherwise it keeps its
+/// 15 s and 60 s. A full check still happens at those intervals.
+@Test @MainActor func healthChecksWakeOftenOnlyWhileADiskIsChecked() {
+    typealias Schedule = AppModel.ConnectionHealthSchedule
+    let short = Schedule.writableCheckInterval
+    #expect(short == .seconds(3))
+    for (checked, active, wait, refresh) in [
+        (true, true, short, Duration.seconds(15)), (true, false, short, .seconds(60)),
+        (false, true, .seconds(15), .seconds(15)), (false, false, .seconds(60), .seconds(60)),
+    ] {
+        let schedule = Schedule(checked: checked, active: active)
+        #expect(schedule.wait == wait && schedule.refresh == refresh)
+        #expect(schedule.checksBetween == checked)
+        #expect(Schedule.tolerance(for: schedule.wait) == (checked ? .seconds(1) : nil))
+    }
+}
+
+/// Only a writable disk the extension serves, last seen connected or reconnecting, is checked
+/// between full checks; a latched, unverified, read-only or native disk isn't.
+@Test @MainActor func onlyAConnectedWritableImageDiskIsCheckedBetweenFullChecks() throws {
+    let identity = try InitiatorIdentity.makeNew()
+    for readOnly in [false, true] {
+        for native in [false, true] {
+            for state in DiskConnectionState.allCases {
+                for unverified in [false, true] {
+                    let id = UUID()
+                    var disk = AttachedDisk(
+                        entry: try AttachmentJournalEntry(
+                            id: id,
+                            descriptor: try ConnectionDescriptor(
+                                profileID: UUID(), portal: Portal("192.0.2.10"),
+                                initiatorName: identity.name,
+                                targetName: "iqn.2026-10.test:disk", lun: LogicalUnit(0),
+                                readOnly: readOnly, isid: identity.seed, mountID: id),
+                            bridgeURL: URL(fileURLWithPath: "/private/tmp/\(id.uuidString)"),
+                            phase: native ? .nativePublication : .connected,
+                            nativeControllerIdentifier: native ? "test.controller" : nil))
+                    disk.phase = .connected
+                    disk.verificationFailed = unverified
+                    disk.connectionState = state
+                    let expected =
+                        !readOnly && !native && !unverified
+                        && (state == .connected || state == .reconnecting)
+                    #expect(disk.isCheckedBetweenHealthRefreshes == expected)
+                    #expect(AppModel.hasCheckedDisk([disk]) == expected)
+                }
+            }
+        }
+    }
+}
+
+/// A guard that refused a write leaves the session connected while the disk's writes have
+/// stopped; the extension then answers "interrupted". The next short check finds it, and a
+/// full check shows the interrupted row, its unsaved-changes warning and an attention
+/// request. A short check that finds nothing new observes nothing.
+@Test @MainActor private func aWritableDiskWhoseWritesStopIsShownAtTheNextShortCheck()
+    async throws
+{
+    let ticks = FollowUpDelays()
+    var attention = 0
+    let (model, backend, _) = try await fixture(
+        .command, healthDelay: ticks.wait, attention: { attention += 1 })
+    let disk = try #require(model.attached.first { $0.displayName == "Work" })
+    try await eventually { ticks.pending == 1 }
+    #expect(ticks.requested == [AppModel.ConnectionHealthSchedule.writableCheckInterval])
+    let inspected = await backend.inspections
+    ticks.release()
+    try await eventually { ticks.pending == 1 && ticks.requested.count == 2 }
+    #expect(await backend.hints == 2)
+    #expect(await backend.inspections == inspected)
+    await backend.setConnectionState(.interrupted, for: disk.id)
+    ticks.release()
+    try await eventually {
+        model.attached.first { $0.id == disk.id }?.connectionState == .interrupted
+    }
+    #expect(await backend.inspections == inspected + 2)
+    let stopped = try #require(model.attached.first { $0.id == disk.id })
+    #expect(model.diskStatus(stopped) == "Connection interrupted")
+    #expect(stopped.warnsAboutUnsavedChanges)
+    #expect(ConnectedDiskRow.message(for: stopped) == unsavedChangesWarning)
+    #expect(attention == 1)
+    // Its normal ejection can't complete, so Force Eject is offered at once, never forced.
+    #expect(model.offersForceEjection(stopped))
+    #expect(model.issue == nil && model.forceEjectionRequest == nil)
+    // Nothing was ejected or released, and the disk is still checked.
+    #expect(await backend.detachAttempts.isEmpty)
+    #expect(await backend.forceAttempts.isEmpty)
+    try await eventually { ticks.pending == 1 }
+    ticks.release()
+    try await eventually { ticks.pending == 1 && ticks.requested.count == 4 }
+    #expect(attention == 1)
+}
+
+/// Short checks never replace the full one: in the background, one wake in twenty (60 s)
+/// still observes every disk.
+/// The full check is due by the clock: waking late, or after slow checks, never postpones it.
+@Test @MainActor private func aWritableDiskIsStillObservedInFullEveryMinute() async throws {
+    let ticks = FollowUpDelays()
+    let clock = OfferClock()
+    // The monitor holds its model weakly; keep it.
+    let (model, backend, _) = try await fixture(.command, clock: clock, healthDelay: ticks.wait)
+    try await eventually { ticks.pending == 1 }
+    let inspected = await backend.inspections
+    for wake in 1...20 {
+        clock.advance(.seconds(3))
+        ticks.release()
+        try await eventually { ticks.pending == 1 && ticks.requested.count == wake + 1 }
+    }
+    #expect(await backend.inspections == inspected + 2)
+    #expect(await backend.hints == 19 * 2)
+    // Wakes that each come 12 s late: the next full check is due at the fifth, not the 20th.
+    for wake in 1...5 {
+        clock.advance(.seconds(12))
+        ticks.release()
+        try await eventually { ticks.pending == 1 && ticks.requested.count == 21 + wake }
+    }
+    #expect(await backend.inspections == inspected + 4)
+    #expect(await backend.hints == 19 * 2 + 4 * 2)
+    #expect(model.attached.count == 2)
+}
+
+/// With only read-only disks connected nothing changes: one full check a minute in the
+/// background, and no short checks.
+@Test @MainActor private func readOnlyDisksKeepTheUsualHealthChecks() async throws {
+    let ticks = FollowUpDelays()
+    let (model, backend, _) = try await fixture(.command, healthDelay: ticks.wait, readOnly: true)
+    try await eventually { ticks.pending == 1 }
+    #expect(ticks.requested == [.seconds(60)])
+    let inspected = await backend.inspections
+    ticks.release()
+    try await eventually { ticks.pending == 1 && ticks.requested.count == 2 }
+    #expect(ticks.requested == [.seconds(60), .seconds(60)])
+    #expect(await backend.inspections == inspected + 2)
+    #expect(await backend.hints == 0)
+    #expect(model.attached.allSatisfy { $0.descriptor.readOnly })
+}
+
+/// A failed ejection of a disk last seen interrupted says that recent changes may not have
+/// been saved, even though the failure leaves its state unknown; a connected disk keeps the
+/// usual message. Either way Force Eject is offered and releases the disk.
+@Test(arguments: [DiskConnectionState.connected, .interrupted])
+@MainActor private func aFailedEjectionSaysWhetherTheConnectionWasInterrupted(
+    _ state: DiskConnectionState
+) async throws {
+    let (model, backend, _) = try await fixture(.command)
+    let disk = try #require(model.attached.first { $0.displayName == "Work" })
+    await backend.setConnectionState(state, for: disk.id)
+    await model.refreshConnectionHealth()
+    let observed = try #require(model.attached.first { $0.id == disk.id })
+    #expect(observed.connectionState == state)
+    #expect(model.offersForceEjection(observed) == (state == .interrupted))
+    model.eject(observed)
+    try await waitForOperation(model)
+    #expect(model.attached.first { $0.id == disk.id }?.connectionState == .unknown)
+    let issue = try #require(model.issue)
+    #expect(issue.title.contains("Couldn’t Be Ejected"))
+    #expect(
+        issue.message
+            == (state == .interrupted
+                ? interruptedEjectionMessage
+                : "The disk may still be connected. Check it in Disk Utility, then try again."))
+    #expect(issue.recoveryAction == .openDiskUtility)
+    #expect(issue.forceEjectionDiskID == disk.id)
+    model.issue = nil
+    model.prepareForceEjection(disk.id)
+    try await waitForOperation(model)
+    let request = try #require(model.forceEjectionRequest)
+    #expect(request.reportsLostConnection == (state != .connected))
+    model.forceEject(request)
+    try await waitForOperation(model)
+    #expect(await backend.forceAttempts == [disk.id])
+    #expect(!model.attached.contains { $0.id == disk.id })
+}
+
+/// Connecting a writable disk beside read-only ones starts the short checks at once, rather
+/// than after the 60 s wait in progress; once only read-only disks remain, the next wait is
+/// the usual one again. Only the first change restarts the monitor.
+@Test @MainActor private func aWritableDiskConnectedBesideReadOnlyOnesIsCheckedAtOnce()
+    async throws
+{
+    let ticks = FollowUpDelays()
+    let (model, _, _) = try await fixture(.command, healthDelay: ticks.wait, readOnly: true)
+    try await eventually { ticks.pending == 1 }
+    #expect(ticks.requested == [.seconds(60)])
+    let readers = model.attached
+    let known = try #require(readers.first).descriptor
+    let id = UUID()
+    var writable = AttachedDisk(
+        entry: try AttachmentJournalEntry(
+            id: id,
+            descriptor: try ConnectionDescriptor(
+                profileID: known.profileID, portal: known.portal,
+                initiatorName: known.initiatorName, targetName: "iqn.2026-10.test:disk-9",
+                lun: LogicalUnit(9), readOnly: false, isid: known.isid, mountID: id),
+            bridgeURL: URL(fileURLWithPath: "/private/tmp/iSCSI-ModelTests/\(id.uuidString)"),
+            phase: .connected))
+    writable.verificationFailed = false
+    writable.connectionState = .connected
+    model.attached = readers + [writable]
+    try await eventually { ticks.requested.count == 2 && ticks.pending == 1 }
+    #expect(ticks.requested.last == AppModel.ConnectionHealthSchedule.writableCheckInterval)
+    #expect(ticks.cancellations == 1)
+    model.attached = readers
+    #expect(ticks.cancellations == 1)
+    ticks.release()
+    try await eventually { ticks.requested.count == 3 && ticks.pending == 1 }
+    #expect(ticks.requested.last == .seconds(60))
+    #expect(ticks.cancellations == 1)
+}
+
+/// A disk whose eject fails because it is in use (EBUSY) after its writes stopped: the row
+/// keeps offering Force Eject, the alert says recent changes may not have been saved, and the
+/// confirmed release completes.
+@Test @MainActor private func aStoppedDiskThatIsInUseStillOffersForceEject() async throws {
+    let (model, backend, _) = try await fixture(.busy)
+    let disk = try #require(model.attached.first { $0.displayName == "Work" })
+    await backend.setConnectionState(.interrupted, for: disk.id)
+    await model.refreshConnectionHealth()
+    let stopped = try #require(model.attached.first { $0.id == disk.id })
+    #expect(model.offersForceEjection(stopped))
+    model.eject(stopped)
+    try await waitForOperation(model)
+    let busy = try #require(model.attached.first { $0.id == disk.id })
+    #expect(busy.connectionState == .interrupted && model.offersForceEjection(busy))
+    let issue = try #require(model.issue)
+    #expect(issue.message == interruptedEjectionMessage)
+    #expect(issue.forceEjectionDiskID == disk.id)
+    model.issue = nil
+    model.prepareForceEjection(disk.id)
+    try await waitForOperation(model)
+    let request = try #require(model.forceEjectionRequest)
+    #expect(request.reportsLostConnection)
+    model.forceEject(request)
+    try await waitForOperation(model)
+    #expect(await backend.forceAttempts == [disk.id])
+    #expect(!model.attached.contains { $0.id == disk.id })
+}
+
+/// A backend with no cheaper check than a full inspection never gets a full check every few
+/// seconds: after one wake finds nothing to check, the usual wait follows, and the cheap check
+/// is tried again only after the next full check.
+@Test @MainActor private func withoutACheapCheckTheUsualScheduleApplies() async throws {
+    let ticks = FollowUpDelays()
+    let (model, backend, _) = try await fixture(.command, healthDelay: ticks.wait)
+    await backend.withholdHints()
+    try await eventually { ticks.pending == 1 }
+    let inspected = await backend.inspections
+    let short = AppModel.ConnectionHealthSchedule.writableCheckInterval
+    ticks.release()
+    try await eventually { ticks.pending == 1 && ticks.requested.count == 2 }
+    #expect(ticks.requested == [short, .seconds(60)])
+    #expect(await backend.inspections == inspected)
+    ticks.release()
+    try await eventually { ticks.pending == 1 && ticks.requested.count == 3 }
+    #expect(ticks.requested == [short, .seconds(60), short])
+    #expect(await backend.inspections == inspected + 2)
+    #expect(model.attached.count == 2)
+}
+
+/// Once every checked disk has stopped, the monitor returns to the usual wait.
+@Test @MainActor private func stoppedDisksEndTheShortChecks() async throws {
+    let ticks = FollowUpDelays()
+    let (model, backend, _) = try await fixture(.command, healthDelay: ticks.wait)
+    try await eventually { ticks.pending == 1 }
+    for disk in model.attached {
+        await backend.setConnectionState(.interrupted, for: disk.id)
+    }
+    await model.refreshConnectionHealth()
+    #expect(!AppModel.hasCheckedDisk(model.attached))
+    let hints = await backend.hints
+    ticks.release()
+    try await eventually { ticks.pending == 1 && ticks.requested.count == 2 }
+    #expect(ticks.requested.last == .seconds(60))
+    #expect(await backend.hints == hints)
+    ticks.release()
+    try await eventually { ticks.pending == 1 && ticks.requested.count == 3 }
+    #expect(ticks.requested.last == .seconds(60))
+    #expect(await backend.hints == hints)
 }

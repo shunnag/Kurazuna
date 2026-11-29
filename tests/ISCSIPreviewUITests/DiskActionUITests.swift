@@ -3,6 +3,16 @@ import XCTest
 /// Per-disk actions in the production views, with the memory-only preview backend.
 /// No disk is mounted, no NAS is contacted, and no Keychain item is used.
 final class DiskActionUITests: XCTestCase {
+    @MainActor func testFinderMenuListsBothMountedVolumes() {
+        let app = launch(japanese: false, fixture: "--multiple-volumes")
+        defer { app.terminate() }
+        let menu = app.menuButtons["Show in Finder"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 10))
+        menu.click()
+        XCTAssertTrue(app.menuItems["Archive"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.menuItems["Media"].exists)
+        app.typeKey(.escape, modifierFlags: [])
+    }
     @MainActor func testEnglishConnectMenuConnectsReadOnly() { checkConnectMenu(japanese: false) }
     @MainActor func testJapaneseConnectMenuConnectsReadOnly() { checkConnectMenu(japanese: true) }
     @MainActor func testEnglishForceEjectNeedsConfirmation() { checkForceEject(japanese: false) }
@@ -127,8 +137,8 @@ final class DiskActionUITests: XCTestCase {
         requestForceEject()
         let message =
             japanese
-            ? "サーバとの接続が切れました。ディスクに保存されていない変更内容は失われます。"
-            : "The connection to the server was lost. Changes that haven’t been saved to the disk will be lost."
+            ? "このディスクは使用できません。強制的に取り出すと、ディスクに保存されていない変更内容は失われます。"
+            : "The disk is unavailable. If you force eject it, any unsaved changes will be lost."
         XCTAssertTrue(text(message, in: window).exists)
         let confirm = window.buttons[japanese ? "強制的に取り出す" : "Force Eject"]
         XCTAssertTrue(confirm.exists && confirm.isEnabled)
@@ -217,8 +227,8 @@ final class DiskActionUITests: XCTestCase {
         XCTAssertTrue(text(confirmation, in: window).waitForExistence(timeout: 10))
         let message =
             japanese
-            ? "サーバとの接続が切れました。ディスクに保存されていない変更内容は失われます。"
-            : "The connection to the server was lost. Changes that haven’t been saved to the disk will be lost."
+            ? "このディスクは使用できません。強制的に取り出すと、ディスクに保存されていない変更内容は失われます。"
+            : "The disk is unavailable. If you force eject it, any unsaved changes will be lost."
         XCTAssertTrue(text(message, in: window).exists)
         record(
             japanese

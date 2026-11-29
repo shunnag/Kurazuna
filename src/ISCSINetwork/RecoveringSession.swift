@@ -56,6 +56,13 @@ public enum SessionRecovery {
     /// opened this disk; a target restoring its configuration (LIO restores a portal group
     /// before its ACLs and CHAP secrets) may reject them for a while. Then the disk stops.
     static let authorizationRetryLimit = Duration.seconds(30)
+    /// How many times the ordering barrier after a lost mutation is sent, when the logical unit
+    /// answers it with a unit attention, which means it didn't run the command.
+    static let barrierAttempts = 3
+    /// The longest a login may wait for its final response while a mutation is unanswered: the
+    /// most `SessionConnector` and `ISCSISession.login` accept. The default recovery window is
+    /// shorter, so this caps only a longer window given to `LUNVolumeFactory.open`.
+    static let longestSettlementLogin = Duration.seconds(300)
 }
 
 /// The write callback a command serves, if any, and whether it already sent data. A callback
@@ -63,12 +70,21 @@ public enum SessionRecovery {
 /// medium may hold some of it.
 final class WriteProgress: Sendable {
     private let state = Mutex(false)
-    private let issued = Mutex<[UInt64]>([])
+    private let issued = Mutex<[(generation: UInt64, epoch: UInt64)]>([])
     var sent: Bool { state.withLock { $0 } }
     func markSent() { state.withLock { $0 = true } }
-    /// The disk's generations (see `SynchronizationCoverage`) this callback sent, in order.
-    var generations: [UInt64] { issued.withLock { $0 } }
-    func note(_ generation: UInt64) { issued.withLock { $0.append(generation) } }
+    var issuedCount: Int { issued.withLock { $0.count } }
+    func generations(in range: Range<Int>) -> [UInt64] {
+        issued.withLock { $0[range].map(\.generation) }
+    }
+    func issuedOnly(in epoch: UInt64, since start: Int) -> Bool {
+        issued.withLock {
+            start < $0.count && $0[start...].allSatisfy { $0.epoch == epoch }
+        }
+    }
+    func note(_ generation: UInt64, epoch: UInt64) {
+        issued.withLock { $0.append((generation, epoch)) }
+    }
 
     @TaskLocal static var current: WriteProgress?
 
@@ -79,6 +95,68 @@ final class WriteProgress: Sendable {
     }
 }
 
+/// Whether one recovery attempt sent a Login request that never got its final response, and
+/// whether the target itself then closed or reset that login's connection. A login left
+/// unanswered otherwise may still be held by the target: LIO holds the first reinstating login
+/// until the old session's tasks end, but not a second one with the same ISID made meanwhile.
+/// One whose connection the target closed is held no longer: tgt ends logins that way while its
+/// service is still being configured after a restart, and so did a relay (run 358, C6).
+final class LoginExchangeRecord: Sendable {
+    private let state = Mutex((awaiting: false, unanswered: false, closedByTarget: false))
+
+    /// Bound by recovery only while a mutation is unanswered. `ISCSISession.login` records into
+    /// it, and `SessionConnector` then tries no further login after an unanswered one. Both then
+    /// let the login wait for its final response until the attempt's deadline, the end of the
+    /// recovery window, instead of the transport's operation timeout and the usual 30 seconds.
+    @TaskLocal static var current: LoginExchangeRecord?
+
+    /// A Login request of this attempt got no final response, whatever ended it. No other login
+    /// follows it within the same attempt.
+    var leftUnanswered: Bool {
+        state.withLock { $0.awaiting || $0.unanswered || $0.closedByTarget }
+    }
+    /// A Login request of this attempt got no final response and the target didn't close its
+    /// connection: it is still awaited, or this side gave it up. The target may still hold it,
+    /// so no other login follows it at all; recovery stops instead.
+    var mayStillBeHeld: Bool { state.withLock { $0.awaiting || $0.unanswered } }
+    func noteRequest() { state.withLock { $0.awaiting = true } }
+    func noteFinalResponse() { state.withLock { $0.awaiting = false } }
+    /// The target closed or reset the connection while a Login request awaited its final
+    /// response. `ISCSISession` notes it only from its transport's own report (see
+    /// `isClosedByTarget(_:receiving:)`) while it hasn't given the login up itself.
+    func noteClosedByTarget() {
+        state.withLock {
+            guard $0.awaiting else { return }
+            $0.awaiting = false
+            $0.closedByTarget = true
+        }
+    }
+    func noteLoginEnded() {
+        state.withLock {
+            if $0.awaiting { $0.unanswered = true }
+            $0.awaiting = false
+        }
+    }
+
+    /// Whether `error`, as a transport's send or receive reported it, means that the peer
+    /// closed or reset the connection: the end of the stream on a receive (`connectionClosed`,
+    /// as `TCPTransport` reports a receive that completes without data or error), or a reset
+    /// or broken connection (ECONNRESET, EPIPE). Errors of the initiator's own making are not:
+    /// a timeout, a cancellation (ECANCELED), a network or route that went down, a refusal.
+    static func isClosedByTarget(_ error: any Error, receiving: Bool) -> Bool {
+        let code: POSIXErrorCode
+        switch error {
+        case ProtocolError.connectionClosed: return receiving
+        case let error as NWError:
+            guard case .posix(let posix) = error else { return false }
+            code = posix
+        case let error as POSIXError: code = error.code
+        default: return false
+        }
+        return code == .ECONNRESET || code == .EPIPE
+    }
+}
+
 public enum SessionRecoveryError: Error, Sendable, Equatable {
     /// A blocked command waited for the whole recovery window.
     case recoveryWindowExpired
@@ -86,6 +164,8 @@ public enum SessionRecoveryError: Error, Sendable, Equatable {
     case abandoned
     /// After logging in again, the logical unit no longer matched the one opened.
     case deviceChanged
+    /// A new login or identity-changing attention broke continuity with removable media.
+    case removableMediumUnconfirmed
     /// After logging in again, the target answered from another portal group.
     case portalGroupChanged
     /// A write kept spanning new connection epochs and couldn't be completed within one.
@@ -93,6 +173,11 @@ public enum SessionRecoveryError: Error, Sendable, Equatable {
     /// A write or synchronization was cancelled after it was sent, so whether the target
     /// applied it is unknown.
     case mutationInterrupted
+    /// A write or synchronization lost its answer with the connection, and the new session
+    /// couldn't establish that the logical unit finished it: its ordering barrier failed or
+    /// went unanswered, or a new login went unanswered while the target kept its connection
+    /// open. A later write could be overtaken by it.
+    case unsettledMutation
 }
 
 extension SessionRecoveryError: LocalizedError {
@@ -101,9 +186,13 @@ extension SessionRecoveryError: LocalizedError {
         case .recoveryWindowExpired: "The connection to the server couldn’t be restored in time."
         case .abandoned: "Reconnecting to the server was stopped."
         case .deviceChanged: "The disk on the server changed while reconnecting."
+        case .removableMediumUnconfirmed:
+            "The server’s removable disk could not be identified again."
         case .portalGroupChanged: "The server answered from a different portal group."
         case .writeRedoLimitExceeded: "The connection kept dropping while saving changes."
         case .mutationInterrupted: "Saving changes to the server was interrupted."
+        case .unsettledMutation:
+            "The server couldn’t confirm that changes sent before the connection dropped were saved."
         }
     }
 }
@@ -121,6 +210,7 @@ public struct LogicalUnitFingerprint: Sendable, Equatable {
     }
     /// Nil when not observed when opening; never compared then.
     public let peripheralDeviceType: UInt8?
+    public let removable: Bool?
     public let capacity: DiskCapacity
     /// Nil when the device didn't report write protection; it must still report none.
     public let writeProtection: Bool?
@@ -132,6 +222,7 @@ public struct LogicalUnitFingerprint: Sendable, Equatable {
 
     public init(information: DiskInformation, designator: Designator) {
         peripheralDeviceType = information.device.peripheralDeviceType
+        removable = information.device.removable
         capacity = information.capacity
         writeProtection = information.isWriteProtected
         self.designator = designator
@@ -140,6 +231,7 @@ public struct LogicalUnitFingerprint: Sendable, Equatable {
     /// Only the capacity and write protection, as a disk opened without the other fields.
     init(capacity: DiskCapacity, writeProtection: Bool?) {
         peripheralDeviceType = nil
+        removable = nil
         self.capacity = capacity
         self.writeProtection = writeProtection
         designator = .notCaptured
@@ -152,6 +244,19 @@ public struct LogicalUnitFingerprint: Sendable, Equatable {
 /// and only then lets the waiting command run again. Without a connector it simply forwards
 /// to its one session, and a lost connection fails the disk as before.
 public actor RecoveringSession {
+    /// The prepared READ/WRITE did not issue on this session. Rebuild it at the same LBA.
+    struct TransferLimit: Error {
+        let bytes: Int
+        var priorRefusals = 0
+    }
+    /// A native SCSI task may expire while its network command is waiting to be retried.
+    /// Check the owner's ticket before every command and Data-Out frame, including on retry.
+    @TaskLocal public static var validateCommandBeforeIssue: (@Sendable () throws -> Void)?
+    /// A native disk must stop if a submitted WRITE or cache barrier loses its outcome. Only the
+    /// native SCSI route (`NativeBlockBackend`) binds it. On every other route, 4Kn Disk.img
+    /// included, such a mutation is ordered by a barrier on the new session (see `settle`).
+    @TaskLocal public static var requiresConfirmedMutation = false
+
     public enum Health: Sendable, Equatable { case unknown, ready, reconnecting, failed, closed }
     typealias Connect = @Sendable (_ timeout: Duration) async throws -> ISCSISession
 
@@ -163,7 +268,8 @@ public actor RecoveringSession {
     /// logical unit, or a lost connection: ask again. `failed` is any other error, which stops
     /// the disk with that error. Only a mismatch is `changed`.
     enum Revalidation: Sendable {
-        case matches, changed, unavailable
+        case matches(maximumTransferBlocks: UInt32)
+        case changed, unavailable
         case failed(any Error)
     }
     /// `unconfirmed`: the device kept answering busy or not ready for the whole recovery window.
@@ -184,9 +290,12 @@ public actor RecoveringSession {
     nonisolated let initialSession: ISCSISession
     nonisolated let clock: RecoveryClock
     nonisolated let recoveryWindow: Duration
+    nonisolated var canReconnect: Bool { connect != nil }
     private let connect: Connect?
     private var portalGroupTag: UInt16?
     private var current: ISCSISession
+    /// RemoteDisk already applies the opening limit. A later login can lower it further.
+    private var maximumTransferBlocks: UInt32 = 0
     private var currentToken = UUID()
     private var pending: UUID?
     private var pendingFailed = false
@@ -207,8 +316,21 @@ public actor RecoveringSession {
         var windowExpired = false
         /// The first authentication or authorization rejection while logging in again.
         var firstAuthorizationRejection: Duration?
+        /// A WRITE or SYNCHRONIZE CACHE sent on the lost session got no status. Until a new
+        /// session's ordering barrier answers GOOD, no session is adopted, and a login left
+        /// unanswered stops the disk instead of being repeated, unless the target ended it by
+        /// closing the connection: that one is retried, and the next session's barrier orders.
+        var unansweredMutation = false
     }
     private var outage = Outage()
+    /// The ordering barrier is outstanding on a session not yet adopted. A window that ends
+    /// meanwhile stops the disk with `unsettledMutation`, whichever timer notices first.
+    private var settling = false
+    /// The login of the attempt in progress, while a mutation is unanswered. A window that ends
+    /// while one of its Login requests awaits a final response, or was given up unanswered,
+    /// stops the disk the same way: that login is never followed by another, and it waits no
+    /// longer than the window. One the target closed is retried, so the window just ends.
+    private var settlementLogin: LoginExchangeRecord?
     /// Increases after every adopted login and every reset unit attention (29h). Data that
     /// wasn't synchronized within one epoch may have been lost with the target's cache.
     public private(set) var epoch: UInt64 = 0
@@ -301,22 +423,29 @@ public actor RecoveringSession {
         }
     }
 
-    /// Runs the command on the current session. After a lost connection the same command
-    /// waits, up to the recovery window, for a revalidated session and is then issued again.
+    /// Runs the command on the current session. Eligible commands can wait for a
+    /// revalidated session and retry. An unconfirmed mutation on the native route stops I/O.
     func execute(
         _ command: SCSICommand, output: Data = Data(),
-        tracking coverage: SynchronizationCoverage? = nil
+        tracking coverage: SynchronizationCoverage? = nil, expectedEpoch: UInt64? = nil
     ) async throws -> SCSIResult {
         guard connect != nil else {
             if case .failed(let error) = phase { throw error }
+            if let expectedEpoch, expectedEpoch != epoch { throw POSIXError(.ESTALE) }
             return try await executeAdmitted(
                 command, output: output, on: current, epoch: epoch, tracking: coverage)
         }
         let mutating = command.direction == .write || [UInt8(0x35), 0x91].contains(command.cdb[0])
         let progress = WriteProgress.current
         while true {
-            let (session, admittedEpoch) = try await admittedSession(
+            let (session, admittedEpoch, limit) = try await admittedSession(
                 mutating: mutating, progress: progress)
+            if let expectedEpoch, expectedEpoch != admittedEpoch { throw POSIXError(.ESTALE) }
+            if limit != 0, [UInt8(0x28), 0x2A, 0x88, 0x8A].contains(command.cdb[0]),
+                command.transferLength / fingerprint.capacity.blockSize > limit
+            {
+                throw TransferLimit(bytes: Int(limit * fingerprint.capacity.blockSize))
+            }
             // From here the target may receive the data, whatever this call reports.
             if command.direction == .write { progress?.markSent() }
             do {
@@ -365,13 +494,25 @@ public actor RecoveringSession {
         // Admission may wait across a reconnect, or be cancelled without issuing a command.
         // Attribute each attempt to the session that can actually receive it.
         let generation = coverage?.beginMutation(epoch: epoch)
-        if let generation { WriteProgress.current?.note(generation) }
+        if let generation { WriteProgress.current?.note(generation, epoch: epoch) }
         defer { if let generation { coverage?.endMutation(generation) } }
-        return try await session.execute(command, lun: lun, output: output)
+        do {
+            // Only the native route confirms its mutations (`requiresConfirmedMutation`). On
+            // the Disk.img route a mutation that loses its answer is ordered by the barrier,
+            // whatever the sector size; a pinned 4Kn one then fails with ESTALE (see `execute`).
+            return try await session.executeCommand(
+                command, lun: lun, output: output, inspection: nil,
+                validateBeforeSend: Self.validateCommandBeforeIssue)
+        } catch let withdrawn as WithdrawnSCSICommand {
+            // If Data-Out was refused, the session has closed with an outstanding WRITE.
+            // It must not be reinstated to replay that command.
+            if withdrawn.afterIssue { failStop(withdrawn.reason) }
+            throw withdrawn.reason
+        }
     }
 
     private func admittedSession(mutating: Bool, progress: WriteProgress?) async throws
-        -> (ISCSISession, UInt64)
+        -> (ISCSISession, UInt64, UInt32)
     {
         while true {
             if Task.isCancelled {
@@ -379,7 +520,7 @@ public actor RecoveringSession {
                 throw CancellationError()
             }
             switch phase {
-            case .ready: return (current, epoch)
+            case .ready: return (current, epoch, maximumTransferBlocks)
             case .failed(let error): throw error
             case .closed: throw SessionRecoveryError.abandoned
             case .reconnecting:
@@ -437,6 +578,11 @@ public actor RecoveringSession {
     private func expireWaiter(_ id: UUID) {
         guard let waiter = waiters.removeValue(forKey: id) else { return }
         outage.windowExpired = true
+        guard !settling, settlementLogin?.mayStillBeHeld != true else {
+            failStop(SessionRecoveryError.unsettledMutation)
+            waiter.continuation.resume(throwing: SessionRecoveryError.unsettledMutation)
+            return
+        }
         waiter.continuation.resume(throwing: SessionRecoveryError.recoveryWindowExpired)
     }
 
@@ -525,15 +671,22 @@ public actor RecoveringSession {
     /// Compares the logical unit with the one opened, using the opening's own queries. The
     /// raw device statuses are classified here, not the opening's own diagnosis of them.
     static func revalidate(
-        _ session: ISCSISession, lun: LogicalUnit, against expected: LogicalUnitFingerprint
+        _ session: ISCSISession, lun: LogicalUnit, against expected: LogicalUnitFingerprint,
+        refreshBlockLimits: Bool
     ) async -> Revalidation {
+        // Page 83h names the logical unit. It cannot identify the medium now in the drive.
+        if expected.removable == true {
+            return .failed(SessionRecoveryError.removableMediumUnconfirmed)
+        }
         do {
             if let type = expected.peripheralDeviceType {
                 let inquiry = try SCSIInquiry(
                     data: try await DiskProbe.readOnly(.inquiry(), session: session, lun: lun).data)
                 // A target restoring its configuration may not present the logical unit yet.
                 guard inquiry.peripheralQualifier == 0 else { return .unavailable }
-                guard inquiry.peripheralDeviceType == type, inquiry.responseDataFormat == 2 else {
+                guard inquiry.peripheralDeviceType == type, inquiry.responseDataFormat == 2,
+                    inquiry.removable == expected.removable
+                else {
                     return .changed
                 }
             }
@@ -541,22 +694,34 @@ public actor RecoveringSession {
                 try await DiskProbe.writeProtection(session: session, lun: lun)
                     == expected.writeProtection
             else { return .changed }
-            let names: Data?
-            switch expected.designator {
-            case .notCaptured: return .matches
-            case .absent: names = nil
-            case .present(let expected): names = expected
+            if expected.designator != .notCaptured {
+                do {
+                    let names = try await DiskProbe.logicalUnitDesignator(
+                        session: session, lun: lun)
+                    guard
+                        names.map(LogicalUnitFingerprint.Designator.present) ?? .absent
+                            == expected.designator
+                    else { return .changed }
+                } catch is DiskProbeIssue {
+                    // The device matched; its names are unknown for now. Ask again later.
+                    return .unavailable
+                }
             }
-            do {
-                guard try await DiskProbe.logicalUnitDesignator(session: session, lun: lun) == names
-                else { return .changed }
-            } catch is DiskProbeIssue {
-                // The device matched; only its names are unknown for now. Ask again later.
+            let limits =
+                refreshBlockLimits
+                ? try await DiskProbe.blockLimits(session: session, lun: lun) : nil
+            return .matches(maximumTransferBlocks: limits?.maximumTransferBlocks ?? 0)
+        } catch {
+            guard await session.state == .ready else {
+                // A deferred status retires even a newly logged-in session. Preserve the
+                // reason before recovery can replace it and clear the error at the target.
+                if let reason = await session.terminationReason,
+                    disposition(ofTermination: reason) == .failStop
+                {
+                    return .failed(reason)
+                }
                 return .unavailable
             }
-            return .matches
-        } catch {
-            guard await session.state == .ready else { return .unavailable }
             return isTransient(error) ? .unavailable : .failed(error)
         }
     }
@@ -600,11 +765,17 @@ public actor RecoveringSession {
         // RemoteDisk reports `connectionLost` as the original failure; it never sends again.
         while true {
             guard case .ready = phase else { return .connectionLost }
+            if Task.isCancelled {
+                failStop(CancellationError())
+                return .changed
+            }
             let session = current
-            let outcome = await Self.revalidate(session, lun: lun, against: fingerprint)
+            let outcome = await Self.revalidate(
+                session, lun: lun, against: fingerprint, refreshBlockLimits: connect != nil)
             guard case .ready = phase, session === current else { return .connectionLost }
             switch outcome {
-            case .matches:
+            case .matches(let limit):
+                maximumTransferBlocks = limit
                 epoch &+= 1
                 return .unchanged
             case .changed:
@@ -624,12 +795,15 @@ public actor RecoveringSession {
                 let wait = SessionRecovery.revalidationBackoff[
                     min(attempts, SessionRecovery.revalidationBackoff.count - 1)]
                 guard clock.elapsed + wait < started + recoveryWindow else {
-                    return unconfirmed(session, mutating: mutating)
+                    return await unconfirmed(session, mutating: mutating)
                 }
                 do {
                     try await pause(until: clock.elapsed + wait)
                 } catch {
-                    return .connectionLost
+                    guard case .ready = phase, session === current else { return .connectionLost }
+                    // The caller stopped waiting while the identity was still unknown.
+                    failStop(error)
+                    return .changed
                 }
                 attempts += 1
             }
@@ -639,12 +813,12 @@ public actor RecoveringSession {
     /// The device couldn't be confirmed within the window. No command may reach it unchecked:
     /// a write or synchronization latches the disk, as when a reconnection takes too long; a
     /// read fails, and the session is replaced through a new, revalidated login.
-    private func unconfirmed(_ session: ISCSISession, mutating: Bool) -> AttentionOutcome {
+    private func unconfirmed(_ session: ISCSISession, mutating: Bool) async -> AttentionOutcome {
         guard connect != nil, !abandoned, !mutating, WriteProgress.current == nil else {
             failStop(SessionRecoveryError.recoveryWindowExpired)
             return .unconfirmed
         }
-        handleTermination(of: session, reason: ProtocolError.connectionClosed)
+        await handleTermination(of: session, reason: ProtocolError.connectionClosed)
         return .unconfirmed
     }
 
@@ -720,13 +894,13 @@ public actor RecoveringSession {
         }
     }
 
-    private func sessionTerminated(token: UUID, reason: any Error) {
+    private func sessionTerminated(token: UUID, reason: any Error) async {
         if token == pending {
             pendingFailed = true
             return
         }
         guard token == currentToken else { return }
-        handleTermination(of: current, reason: reason)
+        await handleTermination(of: current, reason: reason)
     }
 
     private func noteTermination(of session: ISCSISession) async {
@@ -735,17 +909,22 @@ public actor RecoveringSession {
         let recorded = await session.terminationReason
         switch state {
         case .ready, .disconnected, .loggingIn: return
-        case .closing: handleTermination(of: session, reason: ProtocolError.targetEvent(1))
+        case .closing: await handleTermination(of: session, reason: ProtocolError.targetEvent(1))
         case .failed, .closed:
-            handleTermination(of: session, reason: recorded ?? ProtocolError.connectionClosed)
+            await handleTermination(of: session, reason: recorded ?? ProtocolError.connectionClosed)
         }
     }
 
-    private func handleTermination(of session: ISCSISession, reason: any Error) {
+    private func handleTermination(of session: ISCSISession, reason: any Error) async {
+        let uncertain = await session.hasUnconfirmedMutation
         guard case .ready = phase, session === current else { return }
         guard !abandoned, let connect, Self.disposition(ofTermination: reason) == .reconnect
         else {
             failStop(reason)
+            return
+        }
+        guard !uncertain else {
+            failStop(SessionRecoveryError.mutationInterrupted)
             return
         }
         phase = .reconnecting
@@ -766,11 +945,18 @@ public actor RecoveringSession {
         // No task management function (LOGICAL UNIT RESET, ABORT TASK SET) is sent for a
         // command that timed out or was cut off. This relies on RFC 7143 session reinstatement
         // (section 6.3.5): the new login reuses this ISID with a TSIH of 0, so the target
-        // implicitly logs out the old session and terminates its tasks before the new session
-        // runs any command. A command of the old session therefore can't complete after one
-        // sent again on the new session.
-        // Wait out a target-requested Logout; otherwise this just closes the old transport.
+        // must terminate the old session's iSCSI tasks. Reinstatement does not independently
+        // verify completion at the backstore. In the 4Kn TGT trial a write from a terminated
+        // client reached the backing sector after the replacement session's write (REC028).
+        // A mutation left unanswered is therefore ordered by a barrier on the new session
+        // before anything is sent again (see `settle`), whatever the sector size. Only the
+        // native route stops instead (`requiresConfirmedMutation`, see `handleTermination`).
+        // Wait out a target-requested Logout; otherwise this just closes the old transport,
+        // which a failed session has already reset.
         _ = await old.closeGracefully()
+        // Read once the old session has ended, so a session handed over while still ready, or
+        // still retiring at the target's request, can't add a mutation after it was read.
+        outage.unansweredMutation = await old.hasUnansweredMutation
         var delay = min(await old.reconnectionDelay, SessionRecovery.maximumInitialDelay)
         var failures = 0
         while isReconnecting {
@@ -792,6 +978,15 @@ public actor RecoveringSession {
     }
 
     private func attemptTimeout() -> Duration {
+        if outage.unansweredMutation {
+            // The target may hold this login's final response until the old session's tasks
+            // end (LIO). A login it may hold is never followed by another, so it waits as long
+            // as the barrier would, within what the connector and a login accept.
+            let remaining = settlementDeadline() - clock.elapsed
+            return min(
+                SessionRecovery.longestSettlementLogin,
+                max(SessionRecovery.minimumAttemptTimeout, remaining))
+        }
         guard let earliest = waiters.values.map(\.deadline).min() else {
             return SessionRecovery.connectionTimeout
         }
@@ -802,10 +997,24 @@ public actor RecoveringSession {
     }
 
     private func attempt(_ connect: Connect) async -> Attempt {
+        // While a mutation is unanswered, a login whose request went unanswered is never
+        // followed by another: the target may still hold it, and not hold the next one. A login
+        // whose connection the target closed or reset before answering it is held no longer;
+        // it is retried after the usual backoff, and the session finally adopted is ordered by
+        // its barrier first, as after any other failed login.
+        let exchange = outage.unansweredMutation ? LoginExchangeRecord() : nil
+        let timeout = attemptTimeout()
         let session: ISCSISession
         do {
-            session = try await connect(attemptTimeout())
+            settlementLogin = exchange
+            defer { settlementLogin = nil }
+            session = try await LoginExchangeRecord.$current.withValue(exchange) {
+                try await connect(timeout)
+            }
         } catch {
+            if exchange?.mayStillBeHeld == true {
+                return .failStop(SessionRecoveryError.unsettledMutation)
+            }
             if case ProtocolError.loginRejected(let statusClass, let detail) = error,
                 statusClass == 2, detail == 1 || detail == 2
             {
@@ -817,6 +1026,14 @@ public actor RecoveringSession {
                     ? .retry : .failStop(error)
             }
             return Self.disposition(ofLogin: error)
+        }
+        if exchange?.leftUnanswered == true {
+            // An earlier login of this attempt went unanswered before this one completed, even
+            // one the target closed: one login per attempt, and only recovery logs in again.
+            // Latched before closing, so no window ending meanwhile reports another reason.
+            failStop(SessionRecoveryError.unsettledMutation)
+            await session.close()
+            return .failStop(SessionRecoveryError.unsettledMutation)
         }
         guard isReconnecting else {
             await session.close()
@@ -832,13 +1049,15 @@ public actor RecoveringSession {
             _ = await session.closeGracefully()
             return .failStop(SessionRecoveryError.portalGroupChanged)
         }
-        let revalidation = await Self.revalidate(session, lun: lun, against: fingerprint)
+        let revalidation = await Self.revalidate(
+            session, lun: lun, against: fingerprint, refreshBlockLimits: true)
         guard isReconnecting else {
             await session.close()
             return .retry
         }
+        var transferLimit: UInt32
         switch revalidation {
-        case .matches: break
+        case .matches(let limit): transferLimit = limit
         case .changed:
             _ = await session.closeGracefully()
             return .failStop(SessionRecoveryError.deviceChanged)
@@ -854,9 +1073,29 @@ public actor RecoveringSession {
             await session.close()
             return .retry
         }
+        if outage.unansweredMutation {
+            // Once the barrier is sent, this attempt adopts the session only after its GOOD;
+            // every other outcome stops the disk, with no further login.
+            // A failure is latched before the session is closed, so the waiting commands see
+            // its reason and not that of a window ending meanwhile.
+            switch await settle(on: session) {
+            case .settled(let refreshed): transferLimit = refreshed ?? transferLimit
+            case .failed(let error):
+                failStop(error)
+                await session.close()
+                return .failStop(error)
+            }
+            let settled = await session.state == .ready
+            guard isReconnecting, settled, !pendingFailed else {
+                failStop(SessionRecoveryError.unsettledMutation)
+                await session.close()
+                return .failStop(SessionRecoveryError.unsettledMutation)
+            }
+        }
         // Publish the revalidated session and its new epoch in one actor turn, then release
         // the waiting commands. No command reaches the new session before this point.
         current = session
+        maximumTransferBlocks = transferLimit
         currentToken = token
         pending = nil
         epoch &+= 1
@@ -865,5 +1104,99 @@ public actor RecoveringSession {
         recovery = nil
         resumeWaiters(throwing: nil)
         return .adopted
+    }
+
+    // MARK: Ordering barrier
+
+    private enum Settlement {
+        /// The barrier answered GOOD; a revalidation in between may have changed the limit.
+        case settled(transferLimit: UInt32?)
+        case failed(any Error)
+    }
+
+    /// The old session sent a WRITE or SYNCHRONIZE CACHE and got no status for it, and the
+    /// target may still apply it: tgt runs a terminated session's commands to completion
+    /// (REC028). Before the new session is published, this sends one SYNCHRONIZE CACHE covering
+    /// the logical unit with the ORDERED task attribute, and nothing else until its status.
+    /// The logical unit enables it only once every command ahead of it has completed (tgt
+    /// waits for its queue to have no active command; FreeBSD CTL blocks it behind them),
+    /// including the lost one. Only GOOD lets the waiting commands, reads included, run. It is
+    /// not a flush of any data: coverage, and the redo of the write callback with its own
+    /// SYNCHRONIZE CACHE in the new epoch, are unchanged. A unit attention, which means the
+    /// barrier did not run, is absorbed by sending it again, after a revalidation when the
+    /// device may have changed. Any other status, a lost connection, or the end of its wait
+    /// (`settlementDeadline`) stops the disk.
+    private func settle(on session: ISCSISession) async -> Settlement {
+        let deadline = settlementDeadline()
+        let clock = clock
+        settling = true
+        let timer = Task { [weak self] in
+            do { try await clock.sleep(until: deadline) } catch { return }
+            await self?.settlementExpired()
+        }
+        defer {
+            timer.cancel()
+            settling = false
+        }
+        var refreshed: UInt32?
+        for attempt in 1...SessionRecovery.barrierAttempts {
+            // The barrier's own deadline is the same, not the session's command deadline: the
+            // logical unit may hold it behind the old session's commands, or a long flush.
+            let remaining = deadline - clock.elapsed
+            guard remaining > .zero else { return .failed(SessionRecoveryError.unsettledMutation) }
+            let attention: SCSISense
+            do {
+                _ = try await session.executeCommand(
+                    .synchronizeCache10(), lun: lun, output: Data(), inspection: nil,
+                    attribute: .ordered, timeout: remaining)
+                return .settled(transferLimit: refreshed)
+            } catch ProtocolError.scsiFailure(let status, let data) {
+                guard status == 2, let sense = try? SCSISense(data: data), !sense.isDeferred,
+                    sense.isUnitAttention, attempt < SessionRecovery.barrierAttempts
+                else { return .failed(SessionRecoveryError.unsettledMutation) }
+                attention = sense
+            } catch {
+                return .failed(SessionRecoveryError.unsettledMutation)
+            }
+            guard isReconnecting, await session.state == .ready, !pendingFailed else {
+                return .failed(SessionRecoveryError.unsettledMutation)
+            }
+            // The attentions after which RemoteDisk revalidates before sending again: medium
+            // change, reset or power on, changed parameters, changed operating conditions.
+            guard [UInt8(0x28), 0x29, 0x2A, 0x3F].contains(attention.additionalSenseCode) else {
+                continue
+            }
+            switch await Self.revalidate(
+                session, lun: lun, against: fingerprint, refreshBlockLimits: true)
+            {
+            case .matches(let limit): refreshed = limit
+            case .changed: return .failed(SessionRecoveryError.deviceChanged)
+            case .failed(let error): return .failed(error)
+            case .unavailable: return .failed(SessionRecoveryError.unsettledMutation)
+            }
+            guard isReconnecting, await session.state == .ready, !pendingFailed else {
+                return .failed(SessionRecoveryError.unsettledMutation)
+            }
+        }
+        return .failed(SessionRecoveryError.unsettledMutation)
+    }
+
+    private func settlementExpired() {
+        guard settling else { return }
+        failStop(SessionRecoveryError.unsettledMutation)
+    }
+
+    /// While a mutation is unanswered: when an attempt's login stops waiting for its final
+    /// response, and its barrier for its status. That is the end of the outage's recovery
+    /// window, as for the commands waiting in it, not the 15-second transport or 30-second
+    /// command deadline: waiting longer for the same login or the same barrier is no less
+    /// safe, since only an answer releases anything. A window that has already ended (its
+    /// commands failed, and later ones fail at once) is no reason to give up on an answer at
+    /// once: the wait is then a whole window from now, as for an outage in which no command
+    /// has waited yet.
+    private func settlementDeadline() -> Duration {
+        let now = clock.elapsed
+        let end = (outage.windowStart ?? now) + recoveryWindow
+        return end > now ? end : now + recoveryWindow
     }
 }

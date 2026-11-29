@@ -170,7 +170,16 @@ struct ConnectedDiskRow: View {
 
     /// What to do next, below the row's title.
     static func message(for disk: AttachedDisk) -> String? {
+        if disk.warnsAboutUnsavedChanges {
+            return String(
+                localized:
+                    "A file you were saving may be empty or contain only some of your changes. Save a copy of any open files to another disk before ejecting this one."
+            )
+        }
         if disk.hasNoMountedVolumes {
+            if disk.descriptor.readOnly {
+                return String(localized: "No volumes are mounted on this disk.")
+            }
             // The disk may be new, or its volumes may be unreadable or unmounted, so only a
             // new disk is told to be initialized, as Disk Utility calls it.
             return String(
@@ -254,13 +263,25 @@ struct ConnectedDiskRow: View {
         // it lines up in every row whichever actions come before it.
         HStack(spacing: 8) {
             if !disk.needsCleanup, disk.connectionState == .connected,
-                let url = disk.attachment?.volumeURLs.first
+                let volumes = disk.attachment?.volumeURLs, let first = volumes.first
             {
-                Button("Show in Finder") { NSWorkspace.shared.open(url) }
-                    .accessibilityLabel(Text("Show \(name) in Finder"))
-                    .accessibilityInputLabels([
-                        Text("Show in Finder"), Text("Show \(name) in Finder"),
-                    ])
+                if volumes.count == 1 {
+                    Button("Show in Finder") { model.showInFinder(first, on: disk) }
+                        .accessibilityLabel(Text("Show \(name) in Finder"))
+                        .accessibilityInputLabels([
+                            Text("Show in Finder"), Text("Show \(name) in Finder"),
+                        ])
+                } else {
+                    Menu("Show in Finder") {
+                        ForEach(volumes, id: \.self) { volume in
+                            Button {
+                                model.showInFinder(volume, on: disk)
+                            } label: {
+                                Text(verbatim: volume.lastPathComponent)
+                            }
+                        }
+                    }
+                }
             }
             if disk.hasNoMountedVolumes {
                 Button("Open Disk Utility") { model.openDiskUtility() }
@@ -427,10 +448,10 @@ struct FoundDiskRow: View {
     }
 
     @ViewBuilder private func connectControl(existing: AttachedDisk?) -> some View {
-        let enabled = model.canConnect && disk.information != nil && existing == nil
-        if disk.isWriteProtected {
-            // A write-protected disk can only be connected read-only.
-            Button("Connect Read-Only") { model.connect(disk, server: server) }
+        let readOnly = disk.isWriteProtected || model.requiresReadOnlyRecovery
+        let enabled = model.canConnect(disk, readOnly: readOnly) && existing == nil
+        if readOnly {
+            Button("Connect Read-Only") { model.connect(disk, server: server, readOnly: true) }
                 .disabled(!enabled)
                 .accessibilityLabel(
                     Text("Connect Disk \(unit) from \(target.name) read-only")

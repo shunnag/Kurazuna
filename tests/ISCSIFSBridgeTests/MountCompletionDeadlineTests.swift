@@ -384,7 +384,7 @@ private func aBlockResourceDeadlineRequiresItsOwnKernelMount(
             }))
     let volume = try await controller.load(
         resourceURL: reference.url, readOnly: true, blockMount: identity
-    ) { descriptor }
+    ) { (descriptor, nil) }
     while !(await timer.started) { await Task.yield() }
     try await activate(volume)
     clock.expire()

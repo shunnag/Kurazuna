@@ -35,8 +35,8 @@ func aCredentialQueryCannotCrossEditions(_ identity: ApplicationIdentity) throws
     let context = CredentialContext(
         profileID: UUID(), portal: try Portal("127.0.0.1"), username: "test")
     let group = "FQTM2788K5." + identity.keychainGroupSuffix
-    let query = try KeychainCredentialStore.query(
-        for: context, accessGroup: group, identity: identity)
+    let query = try KeychainCredentialStore(accessGroup: group, identity: identity)
+        .query(for: context)
     #expect(query[kSecAttrAccount as String] as? String == context.account)
     #expect(query[kSecAttrService as String] as? String == identity.credentialService)
     #expect(query[kSecAttrAccessGroup as String] as? String == group)
@@ -50,12 +50,34 @@ func aCredentialQueryCannotCrossEditions(_ identity: ApplicationIdentity) throws
         group + ".other",
     ] {
         do {
-            _ = try KeychainCredentialStore.query(
-                for: context, accessGroup: invalid, identity: identity)
+            _ = try KeychainCredentialStore(accessGroup: invalid, identity: identity)
+                .query(for: context)
             Issue.record("An invalid or other-edition group must reject before a Keychain call")
         } catch let error as NSError {
             #expect(error.domain == NSOSStatusErrorDomain)
             #expect(error.code == Int(errSecMissingEntitlement))
+        }
+    }
+}
+
+@Test func appPrivateCredentialsRequireTheSignedAppIDAndUseOnlyThatGroup() throws {
+    let team = "FQTM2788K5"
+    let bundle = "dev.soba.iscsi.kurazuna.storagepilot"
+    let id = team + "." + bundle
+    let context = CredentialContext(
+        profileID: UUID(), portal: try Portal("127.0.0.1"), username: "test")
+    let query = try KeychainCredentialStore(appIdentifier: id, team: team, bundleIdentifier: bundle)
+        .query(for: context)
+    #expect(query[kSecAttrAccessGroup as String] as? String == id)
+    #expect(query[kSecAttrService as String] as? String == bundle + ".chap")
+    #expect(query[kSecAttrAccount as String] as? String == context.account)
+    #expect(query[kSecUseDataProtectionKeychain as String] as? Bool == true)
+    #expect(query[kSecAttrSynchronizable as String] as? Bool == false)
+    for other in [
+        nil, "", id + ".shared", team + "." + ApplicationIdentity.release.keychainGroupSuffix,
+    ] {
+        #expect(throws: NSError.self) {
+            try KeychainCredentialStore(appIdentifier: other, team: team, bundleIdentifier: bundle)
         }
     }
 }

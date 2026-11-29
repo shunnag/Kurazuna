@@ -83,7 +83,7 @@ fixture = lio.fixture
 login_audit = lio.login_audit
 run = lio.run
 
-SCENARIOS = ("R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R13",
+SCENARIOS = ("R1", "R1-4KN", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R12-4KN", "R13",
              "SLEEP")
 DEFAULT_ORDER = ("R3", "R1", "R2", "R4", "R9", "R5", "R10", "R7", "R11", "R12", "R8", "R6")
 SECOND = 1_000_000_000
@@ -1552,11 +1552,11 @@ class Faults:
             return None
         return result.stdout.strip() if result.returncode == 0 else None
 
-    def crash(self, root, snapshot_name):
-        """sysrq-b: immediate reboot without syncing the guest's page cache (LIO fileio with
-        write-back caching keeps acknowledged but unflushed writes there). The configuration is
-        restored explicitly after a snapshot of the backing file at the crash point."""
-        self.vm.configure("save", self.nonce, "manual", capture_output=True, text=True)
+    def crash(self, root, snapshot_name, *, configuration_saved=False):
+        """Reboot only the disposable guest without syncing its page cache. Restore its
+        export explicitly after taking an offline snapshot of the backing file."""
+        if not configuration_saved:
+            self.vm.configure("save", self.nonce, "manual", capture_output=True, text=True)
         before_boot = self.boot_id()
         assert before_boot
         self.sudo("echo 1 > /proc/sys/kernel/sysrq")
@@ -1585,7 +1585,8 @@ class Faults:
         self.record("rebooted", bootedNS=booted_ns, seconds=(booted_ns - crash_ns) / SECOND)
         status = json.loads(self.vm.configure("status", self.nonce, capture_output=True,
                                               text=True).stdout)
-        assert not status["targets"], "The crash snapshot requires the export to be absent"
+        assert not status["targets"] and not status["stores"] and status["sessionCount"] == 0, (
+            "The crash snapshot requires the export and sessions to be absent")
         self.vm.configure("snapshot", self.nonce, timeout=60, capture_output=True, text=True)
         snapshot_ns = time.monotonic_ns()
         self.vm.copy(self.vm.name + ":" + self.vm.staging + "/" + self.nonce + "-snapshot.img",
@@ -1598,7 +1599,7 @@ class Faults:
         self.record("reboot", crashNS=crash_ns, bootedNS=booted_ns, snapshotNS=snapshot_ns,
                     restoredNS=restored_ns, bootIDs=[before_boot, after_boot])
         return dict(crashNS=crash_ns, bootedNS=booted_ns, snapshotNS=snapshot_ns,
-                    restoredNS=restored_ns, restored=restored, status=status)
+                    restoredNS=restored_ns, restored=restored, status=status, bootIDs=[before_boot, after_boot])
 
 
 # MARK: Host observations
@@ -2376,6 +2377,16 @@ class Context:
         return summary
 
 
+def recovery_4kn_geometry(info, device, byte_count):
+    """Check the attached whole disk reported by diskutil before cutting the transport."""
+    expected = dict(DeviceNode=device, DeviceBlockSize=4096, TotalSize=byte_count,
+                    WritableMedia=False, WholeDisk=True)
+    if any(type(info.get(k)) is not type(value) or info[k] != value
+           for k, value in expected.items()):
+        raise ValueError("The attached device is not the expected read-only 4Kn whole disk")
+    return {k: info[k] for k in expected}
+
+
 class Harness:
     def __init__(self, vm, probe, binary_dir, logs, digest_override=None):
         self.vm = vm
@@ -2440,12 +2451,16 @@ class Harness:
         return self.resources_remain(root, result)
 
     def scenario(self, name, body, digest="CRC32C", chap=True, read_only=False, clamp=False,
-                 mutual=False):
+                 mutual=False, native_4kn=False):
         """`clamp`: the forwarder's sockets toward the initiator get small receive buffers
         (ClampedForwarder; R13-dataout). `mutual`: mutual CHAP with a disposable pair of random
         secrets (mutual_credentials), checked on the wire for every Normal login; the evidence
         is searched for the secrets before they are dropped."""
         assert not (mutual and (read_only or not chap)), "mutual CHAP is a read-write CHAP mode"
+        if native_4kn:
+            assert read_only and not mutual
+            assert "ISCSI_TEST_ATTACH_METHOD" not in os.environ
+            assert os.environ.get("ISCSI_TEST_IMAGE_PRESENTATION", "raw") == "raw"
         if self.digest_override:
             digest = self.digest_override
         nonce = str(uuid.uuid4())
@@ -2467,12 +2482,26 @@ class Harness:
         guest_since = guest_epoch(self.vm.name)
         try:
             fixture.write_fixture_manifest(root, "apfs")
-            run([self.probe, "--prepare-fixture", root, nonce], timeout=180)
+            if native_4kn:
+                # Only formatting uses the explicit sector size. The live attachment below
+                # uses the signed product's ordinary read-only path.
+                run([self.probe, "--prepare-geometry-fixture", root, nonce],
+                    env=dict(os.environ, ISCSI_TEST_ATTACH_METHOD="legacy-4k"), timeout=180)
+            else:
+                run([self.probe, "--prepare-fixture", root, nonce], timeout=180)
             image = root / fixture.FIXTURE_IMAGES["apfs"]
-            original = hashlib.sha256(image.read_bytes()).hexdigest()
+            with image.open("rb") as stream:
+                original = hashlib.file_digest(stream, "sha256").hexdigest()
             self.vm.copy(image, self.vm.name + ":" + self.vm.staging + "/" + nonce + ".img")
             configured = True
-            setup_export(self.vm, nonce, digest, chap, original, credentials)
+            if native_4kn:
+                result["gpt"] = lio.geometry_fixture.validate(image)
+                setup = self.vm.configure("setup-geometry", nonce, digest, "yes" if chap else "no",
+                                          "4096", original, capture_output=True, text=True)
+                result["exportBlockSize"] = json.loads(setup.stdout.splitlines()[-1])["blockSize"]
+                assert result["exportBlockSize"] == 4096
+            else:
+                setup_export(self.vm, nonce, digest, chap, original, credentials)
             self.vm.wait_for_target()
             audit = RecoveryWireAudit(lio.expected_normal_digests("lio", digest))
             forwarder = []
@@ -2507,6 +2536,11 @@ class Harness:
                 faults = Faults(self.vm, nonce, audit, context.record)
                 context.faults = faults
                 try:
+                    if native_4kn:
+                        device = plistlib.loads(run(["/usr/sbin/diskutil", "info", "-plist", ready["device"]],
+                                                    capture_output=True, timeout=30).stdout)
+                        result["deviceGeometry"] = recovery_4kn_geometry(
+                            device, ready["device"], result["gpt"]["byteCount"])
                     if mutual:
                         require_mutual_first_login(context)
                     body(context)
@@ -2582,6 +2616,12 @@ class Harness:
                      rejected=c["rejected"], writes=c["writesSent"], syncs=c["syncsGood"])
                 for c in report["connections"]][:64]
             final = context.snapshot("Final.img")
+            if native_4kn:
+                with final.open("rb") as stream:
+                    result["finalSHA256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+                result["sourceSHA256"] = original
+                context.check(result["finalSHA256"] == original, "read-only 4Kn target bytes changed")
+                context.check(report["writes"] == 0, "a write reached the read-only 4Kn target")
             context.verify(final, strict=context.final_strict, label="final")
             status = json.loads(self.vm.configure("status", nonce, capture_output=True,
                                                   text=True).stdout)
@@ -3646,6 +3686,45 @@ def scenario_r11(c):
     released_while_unreachable(c, fault)
 
 
+def scenario_r1_read_only_4kn(c):
+    """An outstanding uncached read resumes on the same 4Kn LUN after transport recovery."""
+    source = c.root / fixture.FIXTURE_IMAGES["apfs"]
+    offset, length = 96 * 1048576, 4096
+    with source.open("rb") as stream:
+        expected = hashlib.sha256(os.pread(stream.fileno(), length, offset)).hexdigest()
+        tail_offset = source.stat().st_size - 65536
+        tail = os.pread(stream.fileno(), 65536, tail_offset)
+        assert len(tail) == 65536 and tail[-4096:-4088] == b"EFI PART"
+    fault = c.faults.blackhole()
+    waiting = c.session.send("raw-read", offset=offset, length=length, sha256=True)
+    lost = c.session.wait_state({"reconnecting"}, fault["startNS"], 90)
+    c.check(lost is not None and c.session.poll(waiting) is None,
+            "the disk did not report reconnecting with the read still pending")
+    heal = c.faults.heal()
+    c.wait_connected(heal["startNS"], 90, "read-only 4Kn reconnect")
+    resumed = c.session.wait(waiting, 90)
+    c.check(fault["appliedNS"] <= resumed.get("startNS", 0) < heal["startNS"] <= resumed.get("endNS", 0),
+            "the read did not span the transport outage")
+    c.check(resumed.get("count") == length and resumed.get("sha256") == expected,
+            "the pending read did not return the original bytes")
+    backup = c.session.command("raw-read", timeout=60, offset=tail_offset, length=len(tail), sha256=True)
+    c.check(backup.get("count") == len(tail) and backup.get("sha256") == hashlib.sha256(tail).hexdigest(),
+            "the reconnected disk returned a different backup GPT")
+    marker = f"FSKit validation {c.nonce}\n".encode()
+    mounted = c.session.command("raw-read", timeout=60, volume="FSKit-validation.txt", length=4096, sha256=True)
+    c.check(mounted.get("count") == len(marker) and mounted.get("sha256") == hashlib.sha256(marker).hexdigest(),
+            "the original mounted volume did not return its marker after reconnect")
+    report = c.audit.recovery_report()
+    recovered = [i for i in report["connections"] if i["sessionType"] == "Normal"
+                 and (i["readyNS"] or 0) >= heal["startNS"] and i["readsSent"]]
+    c.check(any("12" in i["preIO"] and ("9e" in i["preIO"] or "25" in i["preIO"])
+                for i in recovered), "the resumed read lacks a revalidated Normal login")
+    c.measurements["resumedRead"] = dict(outageSeconds=heal["outageNS"] / SECOND, elapsedMS=resumed.get("elapsedMS"),
+                                         dataSHA256=resumed.get("sha256"), backupSHA256=backup.get("sha256"),
+                                         markerSHA256=mounted.get("sha256"))
+    c.check(c.eject().get("status") == "succeeded", "normal eject failed after the reconnect")
+
+
 def scenario_r12(c, variant):
     """Read-only disk, server unreachable: a normal Eject of the idle disk, or a Force Eject
     with an application's read waiting in the extension, ends promptly.
@@ -4195,7 +4274,9 @@ def main():
     parser.add_argument("--scenarios", default=",".join(DEFAULT_ORDER),
                         help="Comma-separated subset of R1..R13 (R4 runs R4, R4-staged and "
                              "R4-auth; R7 runs R7-held and R7-heal; R8 runs R8-serial and "
-                             "R8-size; R12 runs R12-eject and R12-force; R13, which is not in "
+                             "R8-size; R1-4kn verifies read-only 4Kn recovery; "
+                             "R12 runs R12-eject and R12-force; R12-4kn runs both on a "
+                             "read-only native 4Kn APFS disk; R13, which is not in "
                              "the default order, runs R13-datain and R13-response; each R13 "
                              "variant, R13-dataout among them, is also selectable by its name; "
                              "the mutual CHAP variants R3-mutual, R2-mutual and R4-mutual run "
@@ -4287,6 +4368,9 @@ def main():
                     if harness.stop:
                         print("Skipping", name, "after a stuck scenario", flush=True)
                         continue
+                    if name == "R1-4KN":
+                        harness.scenario("R1-4kn", scenario_r1_read_only_4kn, read_only=True, native_4kn=True)
+                        continue
                     if name == "R4":
                         harness.scenario("R4", scenario_r4, "None")
                         for variant, body in (("R4-staged", scenario_r4_staged),
@@ -4299,12 +4383,13 @@ def main():
                         if not harness.stop:
                             harness.scenario("R7-heal", lambda c: scenario_r7(c, "heal"), "None")
                         continue
-                    if name == "R12":
+                    if name in ("R12", "R12-4KN"):
+                        prefix = "R12-4kn" if name == "R12-4KN" else "R12"
                         for variant in ("eject", "force"):
                             if not harness.stop:
-                                harness.scenario("R12-" + variant,
+                                harness.scenario(prefix + "-" + variant,
                                                  lambda c, v=variant: scenario_r12(c, v),
-                                                 "None", read_only=True)
+                                                 "None", read_only=True, native_4kn=name == "R12-4KN")
                         continue
                     if name == "R8":
                         harness.scenario("R8-serial", lambda c: scenario_r8(c, "serial"), "None")

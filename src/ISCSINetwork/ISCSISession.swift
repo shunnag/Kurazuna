@@ -1,6 +1,13 @@
 import Foundation
 @_spi(StorageRecovery) import ISCSICore
 
+/// Before the command PDU is sent, withdrawal leaves the session and its CmdSN usable.
+/// After that point the target may be waiting for Data-Out and the session must close.
+struct WithdrawnSCSICommand: Error {
+    let reason: any Error
+    let afterIssue: Bool
+}
+
 public struct DiscoveredTarget: Sendable, Equatable, Identifiable {
     public let name: String
     public let addresses: [String]
@@ -55,6 +62,7 @@ public actor ISCSISession {
     private var storageInspection: StorageInspectionTicket?
     // Set before the first reservation effect; it never returns to ordinary command admission.
     private var ownedReservation: UUID?
+    private var mountReservation: StorageInspectionTicket?
     private weak var reservedDisk: ReservedDiskAccess?
     private var reservedCommand: (ReservedDiskAccess, UInt64, UUID?)?
     private var reservedBaselineReady = false
@@ -66,6 +74,12 @@ public actor ISCSISession {
     private var decoder: PDUDecoder
     private var pending: [PDU] = []
     private var inFlight = false
+    /// While recovery has a mutation unanswered, this login's responses are awaited without the
+    /// transport's operation timeout: the login's own deadline, the recovery window, bounds them.
+    private var loginAwaitsWindow = false
+    /// The record of the login in progress, while recovery has a mutation unanswered. A close
+    /// or reset by the target while a Login request awaits its final response is noted in it.
+    private var loginExchange: LoginExchangeRecord?
     private var nextTag: UInt32 = 2
     private let clock: SessionClock
     private let commandTimeout: Duration
@@ -86,6 +100,13 @@ public actor ISCSISession {
     private var writeSubmitted = 0
     private var sendingWriteData = false
     private var writeBurstComplete = false
+    // Set at transport admission. An ended session retains this evidence for recovery,
+    // including when its termination observer runs before the command caller resumes.
+    private(set) var hasUnconfirmedMutation = false
+    /// A WRITE or SYNCHRONIZE CACHE was admitted to the transport and no status for it has
+    /// arrived, whatever the block size. Set and kept like `hasUnconfirmedMutation`: the
+    /// target may still apply it after this session ends (REC028).
+    private(set) var hasUnansweredMutation = false
     private var deadlines: [UUID: ContinuousClock.Instant] = [:]
     private var logoutPhase = LogoutPhase.inactive
     private var logoutSent = false
@@ -203,15 +224,39 @@ public actor ISCSISession {
         guard state == .disconnected, !inFlight else { throw ProtocolError.invalidState }
         inFlight = true
         state = .loggingIn
-        defer { inFlight = false }
+        let exchange = LoginExchangeRecord.current
+        // The target may hold a reinstating login's final response until the old session's
+        // tasks end (LIO holds the first one), which can take longer than a TCP operation.
+        loginAwaitsWindow = exchange != nil
+        loginExchange = exchange
+        defer {
+            inFlight = false
+            loginAwaitsWindow = false
+            loginExchange = nil
+            exchange?.noteLoginEnded()
+        }
         do {
             try await withDeadline(timeout: timeout) {
                 var machine = LoginMachine(configuration: self.configuration)
                 var request: PDU? = try machine.start()
                 while let current = request {
+                    // Counted before sending: the target may receive it even if this fails.
+                    exchange?.noteRequest()
                     try await self.send(current, login: true)
-                    request = try machine.accept(await self.receive())
+                    let response = try await self.receive()
+                    do {
+                        request = try machine.accept(response)
+                    } catch {
+                        // A rejection or a redirection is the login's final response.
+                        switch error {
+                        case ProtocolError.loginRejected, ProtocolError.loginRedirect:
+                            exchange?.noteFinalResponse()
+                        default: break
+                        }
+                        throw error
+                    }
                 }
+                exchange?.noteFinalResponse()
                 try await self.finishLogin(machine)
             }
             guard state == .ready else { throw ProtocolError.connectionClosed }
@@ -268,7 +313,9 @@ public actor ISCSISession {
     func finishStorageInspection(
         _ ticket: StorageInspectionTicket, validating expected: SCSIStorageContinuity? = nil
     ) -> Bool {
-        guard storageInspection == ticket, ownedReservation == nil else { return false }
+        guard storageInspection == ticket, ownedReservation == nil, mountReservation == nil else {
+            return false
+        }
         defer { storageInspection = nil }
         if let expected {
             guard !Task.isCancelled, let current = storageContinuity, current == expected,
@@ -287,6 +334,27 @@ public actor ISCSISession {
         else { throw ProtocolError.invalidState }
         return try await executeCommand(
             command, lun: ticket.lun, output: Data(), inspection: ticket)
+    }
+
+    func beginMountReservation(lun: LogicalUnit) throws -> StorageInspectionTicket {
+        let ticket = try beginStorageInspection(lun: lun)
+        mountReservation = ticket
+        return ticket
+    }
+
+    func executeMountCommand(
+        _ command: SCSICommand, output: Data = Data(), ticket: StorageInspectionTicket
+    ) async throws -> SCSIResult {
+        guard [UInt8(0x28), 0x88, 0x2a, 0x8a, 0x89, 0x35, 0x91, 0x5f].contains(command.cdb[0]),
+            mountReservation == ticket, let current = storageContinuity,
+            current.continues(ticket.initial)
+        else { throw ProtocolError.invalidState }
+        let result = try await executeCommand(
+            command, lun: ticket.lun, output: output, inspection: ticket)
+        guard let final = storageContinuity, final.continues(ticket.initial) else {
+            throw ProtocolError.invalidState
+        }
+        return result
     }
 
     func ownUnexposedReservation(_ ticket: StorageInspectionTicket) throws {
@@ -483,20 +551,26 @@ public actor ISCSISession {
             control.command, lun: ticket.lun, output: control.parameters, inspection: ticket)
     }
 
-    private func executeCommand(
+    func executeCommand(
         _ command: SCSICommand, lun: LogicalUnit, output: Data,
-        inspection: StorageInspectionTicket?
+        inspection: StorageInspectionTicket?,
+        validateBeforeSend: (@Sendable () throws -> Void)? = nil,
+        attribute: CommandTransfer.TaskAttribute = .simple, timeout: Duration? = nil
     ) async throws -> SCSIResult {
         guard state == .ready, configuration.targetName != nil else {
             throw state == .closing ? ProtocolError.targetEvent(1) : ProtocolError.invalidState
         }
+        // `timeout` replaces the command deadline for this one exchange.
+        if let timeout, timeout <= .zero { throw ProtocolError.malformed("command timeout") }
         if let active = storageInspection {
             guard inspection == active, lun == active.lun else { throw ProtocolError.busy }
         } else if inspection != nil {
             throw ProtocolError.invalidState
         }
         if command.cdb[0] == 0x5F {
-            guard ownedReservation != nil, inspection?.id == ownedReservation else {
+            guard let inspection,
+                inspection.id == ownedReservation || inspection == mountReservation
+            else {
                 throw ProtocolError.invalidState
             }
         }
@@ -521,11 +595,18 @@ public actor ISCSISession {
             && ownedReservation != nil
         if !metadata && !ownedControl { storageDataAccessed = true }
         do {
-            return try await withDeadline {
-                try await self.executeTask(command, lun: lun, output: output)
+            return try await withDeadline(timeout: timeout) {
+                try await self.executeTask(
+                    command, lun: lun, output: output, validateBeforeSend: validateBeforeSend,
+                    attribute: attribute)
             }
+        } catch let withdrawn as WithdrawnSCSICommand {
+            if withdrawn.afterIssue { await failOperation(withdrawn.reason) }
+            throw withdrawn
         } catch let error as ProtocolError {
             if case .scsiFailure(let status, let data) = error {
+                hasUnconfirmedMutation = false
+                hasUnansweredMutation = false
                 let sense = status == 2 ? try? SCSISense(data: data) : nil
                 // Record before a probe can consume Unit Attention or retry the query.
                 if status == 0x18 || (status == 2 && (sense == nil || sense?.key == 6)) {
@@ -546,15 +627,16 @@ public actor ISCSISession {
         }
     }
 
-    private func executeTask(_ command: SCSICommand, lun: LogicalUnit, output: Data) async throws
-        -> SCSIResult
-    {
+    private func executeTask(
+        _ command: SCSICommand, lun: LogicalUnit, output: Data,
+        validateBeforeSend: (@Sendable () throws -> Void)?, attribute: CommandTransfer.TaskAttribute
+    ) async throws -> SCSIResult {
         guard let parameters else { throw ProtocolError.invalidState }
         let tag = allocateTag()
         var transfer = try CommandTransfer(
             command: command, lun: lun, taskTag: tag, output: output,
             maximumSegmentLength: parameters.targetReceiveSegmentLength,
-            maximumBurstLength: parameters.maximumBurstLength)
+            maximumBurstLength: parameters.maximumBurstLength, attribute: attribute)
         try await waitForCommandWindow()
         activeTag = tag
         writeLength = command.direction == .write ? Int(command.transferLength) : nil
@@ -572,7 +654,7 @@ public actor ISCSISession {
         let request = try transfer.request(
             commandSequenceNumber: current.commandSequenceNumber,
             expectedStatusSequenceNumber: current.expectedStatusSequenceNumber)
-        try await send(request)
+        try await send(request, validateBeforeSend: validateBeforeSend)
         while true {
             let response = try await receive()
             switch try transfer.accept(
@@ -580,13 +662,18 @@ public actor ISCSISession {
                 expectedStatusSequenceNumber: self.parameters!.expectedStatusSequenceNumber)
             {
             case .waiting: continue
-            case .send(let pdus): try await sendData(pdus)
-            case .complete(let result): return result
+            case .send(let pdus): try await sendData(pdus, validateBeforeSend: validateBeforeSend)
+            case .complete(let result):
+                hasUnconfirmedMutation = false
+                hasUnansweredMutation = false
+                return result
             }
         }
     }
 
-    private func sendData(_ pdus: [PDU]) async throws {
+    private func sendData(_ pdus: [PDU], validateBeforeSend: (@Sendable () throws -> Void)?)
+        async throws
+    {
         sendingWriteData = true
         writeBurstComplete = false
         defer { sendingWriteData = false }
@@ -608,7 +695,7 @@ public actor ISCSISession {
                     let start = pdu.data.startIndex + offset
                     let frame = try PDU(
                         header: header, data: Data(pdu.data[start..<(start + count)]))
-                    try await sendFrame(frame, login: false)
+                    try await sendFrame(frame, login: false, validateBeforeSend: validateBeforeSend)
                     offset += count
                     sequence &+= 1
                     await sendGate.release()
@@ -814,10 +901,12 @@ public actor ISCSISession {
         activeTag = allocateTag()
     }
 
-    private func send(_ pdu: PDU, login: Bool = false) async throws {
+    private func send(
+        _ pdu: PDU, login: Bool = false, validateBeforeSend: (@Sendable () throws -> Void)? = nil
+    ) async throws {
         try await acquireSend(for: pdu)
         do {
-            try await sendFrame(pdu, login: login)
+            try await sendFrame(pdu, login: login, validateBeforeSend: validateBeforeSend)
             await sendGate.release()
         } catch {
             await sendGate.release()
@@ -846,7 +935,9 @@ public actor ISCSISession {
         }
     }
 
-    private func sendFrame(_ pdu: PDU, login: Bool) async throws {
+    private func sendFrame(
+        _ pdu: PDU, login: Bool, validateBeforeSend: (@Sendable () throws -> Void)? = nil
+    ) async throws {
         try Task.checkCancellation()
         try checkDeadlines()
         if [UInt8(0x01), 0x05].contains(pdu.opcode),
@@ -896,6 +987,9 @@ public actor ISCSISession {
         // Encoding and waiting for the send gate also consume the exchange's budget.
         try Task.checkCancellation()
         try checkDeadlines()
+        do { try validateBeforeSend?() } catch {
+            throw WithdrawnSCSICommand(reason: error, afterIssue: pdu.opcode == 0x05)
+        }
         if pdu.opcode == 0x05 {
             guard pdu.taskTag == activeTag, let writeLength,
                 pdu.data.count <= writeLength - writeSubmitted
@@ -909,6 +1003,14 @@ public actor ISCSISession {
             // A queued command is not yet sent. Advance only after the final admission checks,
             // before awaiting a callback that may follow a legitimate early peer response.
             parameters?.commandSequenceNumber &+= 1
+            if pdu.flags & 0x20 != 0 || [UInt8(0x35), 0x91].contains(pdu.header[32]) {
+                hasUnansweredMutation = true
+            }
+            if RecoveringSession.requiresConfirmedMutation
+                && (pdu.flags & 0x20 != 0 || [UInt8(0x35), 0x91].contains(pdu.header[32]))
+            {
+                hasUnconfirmedMutation = true
+            }
         }
         if pdu.opcode == 0x06 {
             logoutSent = true
@@ -945,7 +1047,13 @@ public actor ISCSISession {
             } else {
                 try await transport.send(bytes)
             }
-        } catch { throw failureReason ?? error }
+        } catch {
+            // Publish the failed send while this frame still owns the send gate.
+            // A queued mutation must not be admitted on this failed connection.
+            if state == .ready { recordFailure(error) }
+            if login { noteLoginClosedByTarget(error, receiving: false) }
+            throw failureReason ?? error
+        }
     }
 
     private func receive() async throws -> PDU {
@@ -959,15 +1067,43 @@ public actor ISCSISession {
             try Task.checkCancellation()
             guard state == .loggingIn else { throw ProtocolError.invalidState }
             let maximum = min(65_536, decoder.bytesNeeded)
-            let bytes = try await transport.receive(maximumLength: maximum)
+            let bytes: Data
+            do {
+                bytes = try await transport.receive(
+                    maximumLength: maximum, waitingForActivity: loginAwaitsWindow)
+            } catch {
+                noteLoginClosedByTarget(error, receiving: true)
+                throw error
+            }
             try checkDeadlines()
-            guard !bytes.isEmpty else { throw ProtocolError.connectionClosed }
+            guard !bytes.isEmpty else {
+                noteLoginClosedByTarget(ProtocolError.connectionClosed, receiving: true)
+                throw ProtocolError.connectionClosed
+            }
             guard bytes.count <= maximum else {
                 throw ProtocolError.malformed("transport receive length")
             }
             pending = try decoder.append(bytes)
         }
         return pending.removeFirst()
+    }
+
+    /// Notes in recovery's login record (see `LoginExchangeRecord`) that the target closed or
+    /// reset the connection of a Login request awaiting its final response. `error` is what
+    /// this login's own send or receive got from the transport, the end of the stream included.
+    /// It counts only while this session is still logging in, with no failure, cancellation or
+    /// expired deadline of its own. Every way this side gives a login up leaves one of those
+    /// before the transport is closed or reset: `close()` (the connector's abort and deadline
+    /// included) marks the session closed, `fail` (this login's deadline, a cancellation)
+    /// marks it failed, and the transport's own timeout and cancellation end the operation with
+    /// `timedOut` or `CancellationError` before they cancel the connection.
+    private func noteLoginClosedByTarget(_ error: any Error, receiving: Bool) {
+        guard let loginExchange, state == .loggingIn, failureReason == nil, !Task.isCancelled,
+            LoginExchangeRecord.isClosedByTarget(error, receiving: receiving)
+        else { return }
+        let now = clock.now
+        guard !deadlines.values.contains(where: { now >= $0 }) else { return }
+        loginExchange.noteClosedByTarget()
     }
 
     private func startReceiving() {
@@ -1319,6 +1455,13 @@ public actor ISCSISession {
     }
 
     private func stopReceiving(_ error: any Error) async {
+        // A session that failed after logging in is given up, not closed: reset its connection
+        // so bytes still queued for the target, such as a WRITE's Data-Out, are discarded
+        // rather than delivered after a later session's commands. This comes first, before
+        // the reader's cancellation can close the connection gracefully. A failure recorded
+        // after a completed Logout closes it as before.
+        let discards = failureReason != nil && parameters != nil && logoutPhase != .responseReceived
+        if discards { await transport.reset() }
         let window = windowWaiter
         let heartbeat = heartbeatWaiter
         windowWaiter = nil
@@ -1332,7 +1475,7 @@ public actor ISCSISession {
         targetLogoutTask?.cancel()
         receiverTask?.cancel()
         maintenanceTask?.cancel()
-        await transport.close()
+        if !discards { await transport.close() }
         // Exchanges still draining cancel their own deadline waits; then the timer stops.
         clock.releaseWhenIdle()
     }

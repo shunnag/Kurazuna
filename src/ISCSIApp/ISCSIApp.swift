@@ -3,8 +3,9 @@ import SwiftUI
 
 @main
 struct ISCSIApp: App {
-    @State private var model = AppModel()
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
+    private var model: AppModel { delegate.applicationModel }
 
     #if KURAZUNA_UPDATES
         @StateObject private var updates = SoftwareUpdates()
@@ -71,8 +72,11 @@ private struct AppRootView: View {
             .task {
                 delegate.model = model
                 delegate.showMainWindow = { [openWindow] in openWindow(id: "main") }
+                #if DEBUG
+                    if delegate.requestsMountCycle { return }
+                #endif
                 await model.load()
-                await model.monitorConnections()
+                await model.refreshConnectionHealth()
             }
     }
 }

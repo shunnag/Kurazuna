@@ -1,5 +1,6 @@
 import Foundation
 import ISCSICore
+import Synchronization
 import Testing
 
 @testable import ISCSINetwork
@@ -122,7 +123,7 @@ func oldOrInvalidCommandWindowsDoNotStallAnEstablishedSession(_ update: String) 
     let session = try ISCSISession(
         transport: transport, configuration: configuration(normal: true),
         commandTimeout: .milliseconds(200))
-    try await session.login()
+    try await session.login(timeout: .seconds(30))
     try await transport.ping(
         expected: update == "old-limit" ? 1 : update == "invalid-pair" ? 2 : 50,
         maximum: update == "future-invalid-pair" ? 48 : 0)
@@ -154,6 +155,40 @@ func aWindowWithNoRemainingCreditWaitsForANewerLimit(_ start: UInt32) async thro
     try await transport.ping(expected: start &+ 1, maximum: start &+ 1)
     #expect(try await pending.value.data.isEmpty)
     #expect(await transport.writes.filter { $0.opcode == 1 }.count == 2)
+    await session.close()
+}
+
+@Test func aWithdrawnCommandWaitingForCreditLeavesTheSessionAndCreditUsable() async throws {
+    let transport = try WindowTransport(singleCredit: true)
+    let time = ManualSessionTime()
+    let session = try ISCSISession(
+        transport: transport, configuration: configuration(normal: true),
+        commandTimeout: .seconds(15), clock: time.source)
+    let lun = try LogicalUnit(0)
+    try await session.login()
+    _ = try await session.execute(.testUnitReady(), lun: lun)
+    let valid = Mutex(true)
+    let pending = Task {
+        try await session.executeCommand(
+            .testUnitReady(), lun: lun, output: Data(), inspection: nil,
+            validateBeforeSend: {
+                guard valid.withLock({ $0 }) else { throw POSIXError(.EIO) }
+            })
+    }
+    try await awaitWindowPhase { time.hasSleeper(after: .seconds(15)) }
+    valid.withLock { $0 = false }
+    try await transport.ping(expected: 2, maximum: 2)
+    do {
+        _ = try await pending.value
+        Issue.record("A withdrawn task consumed a command credit")
+    } catch let withdrawn as WithdrawnSCSICommand {
+        #expect(!withdrawn.afterIssue && withdrawn.reason as? POSIXError == POSIXError(.EIO))
+    }
+    #expect(await transport.writes.filter { $0.opcode == 1 }.count == 1)
+    _ = try await session.execute(.testUnitReady(), lun: lun)
+    #expect(
+        await transport.writes.filter { $0.opcode == 1 }.map { $0.header.uint32(at: 24) } == [1, 2])
+    #expect(await session.state == .ready)
     await session.close()
 }
 

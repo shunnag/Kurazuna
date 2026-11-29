@@ -10,7 +10,7 @@ struct AppPermissionGuidance {
         name = identity.applicationName
     }
 
-    var enableTitle: String { String(localized: "Allow \(name) to Connect Disks") }
+    var enableTitle: String { String(localized: "The \(name) File System Extension Is Off") }
     var installationTitle: String { String(localized: "Check the \(name) Installation") }
     var moveTitle: String { String(localized: "Move \(name) in Finder") }
     var moveMessage: String {

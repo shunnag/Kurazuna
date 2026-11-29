@@ -153,6 +153,10 @@ final class SynchronizationCoverage: Sendable {
 public final class RemoteDisk: Sendable {
     public let capacity: DiskCapacity
     public let isReadOnly: Bool
+    public var logicalUnitNames: Data? {
+        guard case .present(let names) = connection.fingerprint.designator else { return nil }
+        return names
+    }
     /// The opening session. Only the reserved path uses it directly; every shipping command
     /// goes through `connection`, which owns the current session after any reconnection.
     private let session: ISCSISession
@@ -161,8 +165,10 @@ public final class RemoteDisk: Sendable {
     private let gate = OwnedIOGate()
     private let evidenceJournal: MutationEvidenceJournal
     private let useSync16 = Mutex(false)
+    private let maximumCompareAndWriteBlocks: UInt8
     private let maximumTransferLength: Int
     private let diagnostics: IODiagnostics.Recorder?
+    private let mountReservation = Mutex<MountWriteReservation?>(nil)
     private let reservedAccess: ReservedDiskAccess?
     private let transportCloser = Mutex<ReservedTransportCompletion?>(nil)
     /// Awake time for retrying unexecuted commands: by default the connection's own clock.
@@ -179,12 +185,14 @@ public final class RemoteDisk: Sendable {
     ///   may follow a device change is retried only while this and the capacity still match.
     public convenience init(
         session: ISCSISession, lun: LogicalUnit, capacity: DiskCapacity, readOnly: Bool,
-        maximumTransferBlocks: UInt32 = 0, writeProtection: Bool? = nil,
+        maximumTransferBlocks: UInt32 = 0, maximumCompareAndWriteBlocks: UInt8 = 0,
+        writeProtection: Bool? = nil,
         diagnostics: IODiagnostics.Recorder? = IODiagnostics.live(layer: .remoteDisk)
     ) {
         self.init(
             session: session, lun: lun, capacity: capacity, readOnly: readOnly,
-            maximumTransferBlocks: maximumTransferBlocks, diagnostics: diagnostics,
+            maximumTransferBlocks: maximumTransferBlocks,
+            maximumCompareAndWriteBlocks: maximumCompareAndWriteBlocks, diagnostics: diagnostics,
             reservedAccess: nil, writeProtection: writeProtection)
     }
 
@@ -192,12 +200,14 @@ public final class RemoteDisk: Sendable {
     /// compared after each reconnection are the ones observed when it was opened.
     public convenience init(
         connection: RecoveringSession, readOnly: Bool, maximumTransferBlocks: UInt32 = 0,
+        maximumCompareAndWriteBlocks: UInt8 = 0,
         diagnostics: IODiagnostics.Recorder? = IODiagnostics.live(layer: .remoteDisk)
     ) {
         self.init(
             session: connection.initialSession, lun: connection.lun,
             capacity: connection.fingerprint.capacity, readOnly: readOnly,
-            maximumTransferBlocks: maximumTransferBlocks, diagnostics: diagnostics,
+            maximumTransferBlocks: maximumTransferBlocks,
+            maximumCompareAndWriteBlocks: maximumCompareAndWriteBlocks, diagnostics: diagnostics,
             reservedAccess: nil, writeProtection: connection.fingerprint.writeProtection,
             connection: connection)
     }
@@ -208,7 +218,8 @@ public final class RemoteDisk: Sendable {
     /// `retryClock` overrides the connection's clock for retrying unexecuted commands.
     init(
         session: ISCSISession, lun: LogicalUnit, capacity: DiskCapacity, readOnly: Bool,
-        maximumTransferBlocks: UInt32 = 0, diagnostics: IODiagnostics.Recorder?,
+        maximumTransferBlocks: UInt32 = 0, maximumCompareAndWriteBlocks: UInt8 = 0,
+        diagnostics: IODiagnostics.Recorder?,
         reservedAccess: ReservedDiskAccess?, writeProtection: Bool? = nil,
         retainedMutationBytes: Int? = nil, retryClock: RecoveryClock? = nil,
         connection: RecoveringSession? = nil
@@ -226,6 +237,7 @@ public final class RemoteDisk: Sendable {
         self.isReadOnly = readOnly
         self.diagnostics = diagnostics
         self.reservedAccess = reservedAccess
+        self.maximumCompareAndWriteBlocks = maximumCompareAndWriteBlocks
         self.retryClock = retryClock ?? self.connection.clock
         evidenceJournal = MutationEvidenceJournal(
             byteCount: capacity.byteCount, blockSize: capacity.blockSize,
@@ -254,7 +266,96 @@ public final class RemoteDisk: Sendable {
         try await WriteProgress.within { try await self.writeAligning(offset: offset, data: data) }
     }
 
-    private func writeAligning(offset: Int64, data: Data) async throws {
+    /// As `write(offset:data:)`, but every WRITE goes only to a session of connection epoch
+    /// `epoch`: after a reconnection it fails with ESTALE before that WRITE is sent, including
+    /// one sent before the reconnection whose answer was lost with the connection. A read that
+    /// a partial-block write needs is not pinned, and a write split into several commands may
+    /// have sent its earlier ones in `epoch`. A guarded 4Kn image verifies the new epoch and
+    /// writes again (`GuardedImageDisk`).
+    public func write(offset: Int64, data: Data, inEpoch epoch: UInt64) async throws {
+        try await WriteProgress.within {
+            try await self.writeAligning(offset: offset, data: data, expectedEpoch: epoch)
+        }
+    }
+
+    /// Reserve this fixed-session disk before publishing any writable filesystem item.
+    /// The caller has inspected the medium and must inspect it again under the reservation.
+    public func reserveMountWrites(mountID: UUID, store: any OwnedReservationIntentStore)
+        async throws
+    {
+        guard !isReadOnly, !connection.canReconnect, reservedAccess == nil,
+            capacity.blockSize == 4096, maximumCompareAndWriteBlocks > 0
+        else { throw ProtocolError.unsupported("fixed-session 4Kn mount reservation") }
+        try await serialized(trace: nil) {
+            guard self.mountReservation.withLock({ $0 == nil }) else { throw ProtocolError.busy }
+            do {
+                let reservation = try await MountWriteReservation.acquire(
+                    on: self.session, lun: self.lun, capacity: self.capacity, mountID: mountID,
+                    store: store)
+                self.mountReservation.withLock { $0 = reservation }
+                try await self.synchronizeAdmitted(reporting: nil, trace: nil)
+            } catch {
+                await self.connection.failStop(error)
+                await self.session.close()
+                throw error
+            }
+        }
+    }
+
+    /// Atomically replace one block of a 4Kn LUN while it belongs to the connection
+    /// on which the caller inspected it. The caller must still synchronize the target.
+    public func compareAndWriteBlock(
+        lba: UInt64, expected: Data, replacement: Data, inEpoch epoch: UInt64
+    ) async throws {
+        guard !isReadOnly else { throw POSIXError(.EROFS) }
+        guard reservedAccess == nil, capacity.blockSize == 4096, maximumCompareAndWriteBlocks > 0
+        else { throw POSIXError(.ENOTSUP) }
+        guard lba < capacity.blockCount, expected.count == 4096, replacement.count == 4096 else {
+            throw POSIXError(.EINVAL)
+        }
+        let command = try SCSICommand.compareAndWrite(lba: lba, blocks: 1, blockSize: 4096)
+        try await IODiagnostics.withOperation(.write, recorder: diagnostics) { trace in
+            try await self.serialized(trace: trace) {
+                guard await self.connection.epoch == epoch else { throw POSIXError(.ESTALE) }
+                try await IODiagnostics.backend(.write, trace: trace) { attempt in
+                    let sequence = self.evidenceJournal.beginWrite(
+                        offset: lba * 4096, payload: replacement)
+                    do {
+                        let result: SCSIResult
+                        if self.mountReservation.withLock({ $0 != nil }) {
+                            result = try await self.executeBlock(
+                                command, output: expected + replacement)
+                        } else {
+                            result = try await self.connection.execute(
+                                command, output: expected + replacement, tracking: self.coverage,
+                                expectedEpoch: epoch)
+                        }
+                        guard result.residualCount == 0, result.data.isEmpty,
+                            await self.connection.epoch == epoch
+                        else { throw POSIXError(.EIO) }
+                        self.evidenceJournal.finishWrite(sequence, outcome: .fullyAcknowledged)
+                    } catch {
+                        let outcome: MutationWriteOutcome
+                        if case ProtocolError.scsiFailure(let status, _) = error {
+                            outcome = .failedResponse(status)
+                        } else {
+                            outcome = .indeterminate
+                        }
+                        self.evidenceJournal.finishWrite(sequence, outcome: outcome)
+                        self.recordMutationFailure(
+                            error, trace: trace, originatingAttempt: attempt,
+                            operation: .write, sequence: sequence)
+                        await self.connection.failStop(error)
+                        throw error
+                    }
+                }
+            }
+        }
+    }
+
+    private func writeAligning(offset: Int64, data: Data, expectedEpoch: UInt64? = nil)
+        async throws
+    {
         try await IODiagnostics.withOperation(.write, recorder: diagnostics) { trace in
             guard !isReadOnly else { throw POSIXError(.EROFS) }
             try validate(offset: offset, length: data.count)
@@ -279,17 +380,14 @@ public final class RemoteDisk: Sendable {
                 var cursor = 0
                 while cursor < aligned.count {
                     let count = min(self.maximumTransferLength, aligned.count - cursor)
-                    let command = try SCSICommand.write(
-                        lba: (start + UInt64(cursor)) / blockSize,
-                        blocks: UInt32(count) / self.capacity.blockSize,
-                        blockSize: self.capacity.blockSize)
                     let output = Data(
                         aligned[
                             (aligned.startIndex + cursor)..<(aligned.startIndex + cursor + count)])
                     let sequence = self.evidenceJournal.beginWrite(
                         offset: start + UInt64(cursor), payload: output)
-                    _ = try await self.executeMutation(
-                        command, output: output, evidenceSequence: sequence, trace: trace)
+                    try await self.executeMutation(
+                        offset: start + UInt64(cursor), output: output, evidenceSequence: sequence,
+                        trace: trace, expectedEpoch: expectedEpoch)
                     cursor += count
                 }
             }
@@ -297,21 +395,60 @@ public final class RemoteDisk: Sendable {
     }
 
     public func synchronize() async throws {
-        try await synchronize(reporting: nil)
+        try await synchronize(reporting: nil, skipClean: true)
+    }
+
+    /// As `synchronize()`, sent only on a session of connection epoch `epoch`: after a
+    /// reconnection it fails with ESTALE before the SYNCHRONIZE CACHE is sent.
+    public func synchronize(inEpoch epoch: UInt64) async throws {
+        try await synchronize(reporting: nil, skipClean: true, expectedEpoch: epoch)
+    }
+
+    /// A native disk barrier needs the target's completion even when no local write is pending.
+    public func synchronizeAtTarget() async throws {
+        guard !isReadOnly else { throw POSIXError(.EROFS) }
+        try await synchronize(reporting: nil, skipClean: false)
+    }
+
+    /// A retiring FSKit image needs a new target acknowledgment and coverage of every
+    /// mutation, including writes issued before recovery changed the connection epoch.
+    /// - Parameter epoch: When given, the barrier is sent only in that connection epoch, as
+    ///   with `synchronize(inEpoch:)`.
+    public func synchronizeForImageEjection(inEpoch epoch: UInt64? = nil) async throws {
+        guard !isReadOnly && reservedAccess == nil else { throw POSIXError(.EROFS) }
+        try await IODiagnostics.withOperation(.synchronize, recorder: diagnostics) { trace in
+            try await self.serialized(trace: trace) {
+                try await self.synchronizeAdmitted(
+                    reporting: nil, trace: trace, expectedEpoch: epoch)
+                guard self.coverage.isClean else { throw POSIXError(.EIO) }
+                if let reservation = self.mountReservation.withLock({ $0 }) {
+                    do {
+                        try await reservation.releaseAfterSynchronization()
+                        await self.connection.close()
+                    } catch {
+                        await self.connection.failStop(error)
+                        throw error
+                    }
+                }
+            }
+        }
     }
 
     func synchronize(access: ReservedDiskAccess) async throws {
         guard access === reservedAccess else { throw MutationRecoveryIssue.wrongContext }
-        try await synchronize(reporting: access)
+        try await synchronize(reporting: access, skipClean: false)
     }
 
-    private func synchronize(reporting access: ReservedDiskAccess?) async throws {
+    private func synchronize(
+        reporting access: ReservedDiskAccess?, skipClean: Bool, expectedEpoch: UInt64? = nil
+    ) async throws {
         try await IODiagnostics.withOperation(.synchronize, recorder: diagnostics) { trace in
             trace?.record(.validated)
             guard !self.isReadOnly else { return }
             try await self.serialized(trace: trace) {
-                if access == nil, try await self.skipsCleanSynchronization() { return }
-                try await self.synchronizeAdmitted(reporting: access, trace: trace)
+                if skipClean, try await self.skipsCleanSynchronization() { return }
+                try await self.synchronizeAdmitted(
+                    reporting: access, trace: trace, expectedEpoch: expectedEpoch)
             }
         }
     }
@@ -323,13 +460,15 @@ public final class RemoteDisk: Sendable {
     /// executes, so the connection's own failure is thrown here. The reserved path, and a
     /// single session that is no longer usable, always send it.
     private func skipsCleanSynchronization() async throws -> Bool {
-        guard reservedAccess == nil, coverage.isClean else { return false }
+        guard reservedAccess == nil, mountReservation.withLock({ $0 == nil }), coverage.isClean
+        else { return false }
         try await connection.checkAdmission()
         return await connection.admitsCommands
     }
 
     private func synchronizeAdmitted(
-        reporting access: ReservedDiskAccess?, trace: IODiagnostics.Trace?
+        reporting access: ReservedDiskAccess?, trace: IODiagnostics.Trace?,
+        expectedEpoch: UInt64? = nil
     ) async throws {
         let origin = trace == nil ? nil : DiagnosticOrigin()
         evidenceJournal.beginSynchronization()
@@ -340,11 +479,13 @@ public final class RemoteDisk: Sendable {
         do {
             if useSync16.withLock({ $0 }) {
                 _ = try await executeSynchronization(
-                    .synchronizeCache16(), kind: .synchronize16, trace: trace, origin: origin)
+                    .synchronizeCache16(), kind: .synchronize16, trace: trace, origin: origin,
+                    expectedEpoch: expectedEpoch)
             } else {
                 do {
                     _ = try await executeSynchronization(
-                        .synchronizeCache10(), kind: .synchronize10, trace: trace, origin: origin)
+                        .synchronizeCache10(), kind: .synchronize10, trace: trace, origin: origin,
+                        expectedEpoch: expectedEpoch)
                 } catch let ProtocolError.scsiFailure(status, data) {
                     // Only a current invalid-opcode response establishes that this
                     // format was not implemented. Invalid fields and deferred errors
@@ -355,7 +496,8 @@ public final class RemoteDisk: Sendable {
                         await self.admitsCommands
                     else { throw ProtocolError.scsiFailure(status: status, sense: data) }
                     _ = try await executeSynchronization(
-                        .synchronizeCache16(), kind: .synchronize16, trace: trace, origin: origin)
+                        .synchronizeCache16(), kind: .synchronize16, trace: trace, origin: origin,
+                        expectedEpoch: expectedEpoch)
                     useSync16.withLock { $0 = true }
                 }
             }
@@ -422,8 +564,8 @@ public final class RemoteDisk: Sendable {
         var firstChange: Duration?
         var redone = 0
         let progress = WriteProgress.current
-        // How many generations this callback's earlier passes sent.
-        var earlier = 0
+        let first = progress?.issuedCount ?? 0
+        var passStart = first
         while true {
             let value: Value
             do {
@@ -437,14 +579,20 @@ public final class RemoteDisk: Sendable {
                 throw error
             }
             let after = await connection.epoch
-            guard after != epoch else {
+            // An aligned native write needs no pre-read. If recovery ended before its first
+            // WRITE was admitted, the entire write and its barrier already ran on the new
+            // session. A partial-sector write can depend on a read from the previous epoch.
+            let nativePassCompleted =
+                RecoveringSession.requiresConfirmedMutation
+                && progress?.issuedOnly(in: after, since: passStart) == true
+            guard after != epoch && !nativePassCompleted else {
                 // This pass sent everything again and flushed it within one epoch.
-                if earlier > 0, let progress {
-                    coverage.supersede(Array(progress.generations.prefix(earlier)))
+                if passStart > first, let progress {
+                    coverage.supersede(progress.generations(in: first..<passStart))
                 }
                 return value
             }
-            earlier = progress?.generations.count ?? 0
+            passStart = progress?.issuedCount ?? passStart
             let now = connection.clock.elapsed
             let start = firstChange ?? now
             firstChange = start
@@ -645,21 +793,28 @@ public final class RemoteDisk: Sendable {
         var data = Data()
         while position < alignedEnd {
             let count = min(UInt64(maximumTransferLength), alignedEnd - position)
-            let command = try SCSICommand.read(
-                lba: position / blockSize,
-                blocks: UInt32(count / blockSize), blockSize: capacity.blockSize)
-            let result = try await IODiagnostics.backend(.read, trace: trace) { attempt in
-                // A read failure alone leaves the disk usable, but a changed device must not.
-                try await self.executeBlock(command) { error in
-                    self.recordMutationFailure(
-                        error, trace: trace, originatingAttempt: attempt, operation: .read,
-                        sequence: nil)
+            let start = position
+            let bytes = try await IODiagnostics.backend(.read, trace: trace) { attempt in
+                var bytes = Data()
+                try await self.transferChunks(length: Int(count)) { range, refusals in
+                    let command = try SCSICommand.read(
+                        lba: (start + UInt64(range.lowerBound)) / blockSize,
+                        blocks: UInt32(range.count) / self.capacity.blockSize,
+                        blockSize: self.capacity.blockSize)
+                    let result = try await self.executeBlock(command, priorRefusals: refusals) {
+                        error in
+                        self.recordMutationFailure(
+                            error, trace: trace, originatingAttempt: attempt, operation: .read,
+                            sequence: nil)
+                    }
+                    guard result.residualCount == 0, result.data.count == range.count else {
+                        throw ProtocolError.malformed("short disk read")
+                    }
+                    if bytes.isEmpty { bytes = result.data } else { bytes.append(result.data) }
                 }
+                return bytes
             }
-            guard result.residualCount == 0, result.data.count == Int(count) else {
-                throw ProtocolError.malformed("short disk read")
-            }
-            data.append(result.data)
+            data.append(bytes)
             position += count
         }
         let displacement = Int(offset - alignedStart)
@@ -673,21 +828,62 @@ public final class RemoteDisk: Sendable {
         else { throw POSIXError(.EINVAL) }
     }
 
-    private func executeMutation(
-        _ command: SCSICommand, output: Data, evidenceSequence: UInt64?,
-        trace: IODiagnostics.Trace?
-    ) async throws -> SCSIResult {
-        try await IODiagnostics.backend(.write, trace: trace) { attempt in
+    /// A smaller limit can become known while a command waits for admission. Only GOOD
+    /// advances the cursor. A local resize keeps the retry budget for the current LBA.
+    private func transferChunks(
+        length: Int, perform: (Range<Int>, Int) async throws -> Void
+    ) async throws {
+        var limit = length
+        var cursor = 0
+        var refusals = 0
+        while cursor < length {
+            let end = cursor + min(limit, length - cursor)
             do {
-                let result = try await self.executeBlock(command, output: output)
-                guard result.residualCount == 0 else {
-                    throw ProtocolError.malformed("short disk write")
+                try await perform(cursor..<end, refusals)
+                cursor = end
+                refusals = 0
+            } catch let smaller as RecoveringSession.TransferLimit {
+                guard smaller.bytes > 0, smaller.bytes < end - cursor else { throw smaller }
+                limit = smaller.bytes
+                refusals = smaller.priorRefusals
+            }
+        }
+    }
+
+    private func executeMutation(
+        offset: UInt64, output: Data, evidenceSequence: UInt64?,
+        trace: IODiagnostics.Trace?, expectedEpoch: UInt64? = nil
+    ) async throws {
+        try await IODiagnostics.backend(.write, trace: trace) { attempt in
+            var acknowledged = 0
+            do {
+                try await self.transferChunks(length: output.count) { range, refusals in
+                    let command = try SCSICommand.write(
+                        lba: (offset + UInt64(range.lowerBound)) / UInt64(self.capacity.blockSize),
+                        blocks: UInt32(range.count) / self.capacity.blockSize,
+                        blockSize: self.capacity.blockSize)
+                    let bytes = range.count == output.count ? output : output.subdata(in: range)
+                    let result = try await self.executeBlock(
+                        command, output: bytes, priorRefusals: refusals,
+                        expectedEpoch: expectedEpoch)
+                    guard result.residualCount == 0 else {
+                        throw ProtocolError.malformed("short disk write")
+                    }
+                    acknowledged += range.count
                 }
                 self.evidenceJournal.finishWrite(evidenceSequence, outcome: .fullyAcknowledged)
-                return result
+            } catch let error as POSIXError
+                where error.code == .ESTALE && expectedEpoch != nil && acknowledged == 0
+            {
+                // The pinned epoch ended before any of this write was acknowledged: withdrawn.
+                // Either none of it was sent, or the WRITE sent lost its answer with the
+                // connection and the new session's barrier ordered it before the new epoch
+                // began. The caller verifies the new epoch and writes the same bytes again.
+                self.evidenceJournal.withdrawWrite(evidenceSequence)
+                throw error
             } catch {
                 let outcome: MutationWriteOutcome
-                if case ProtocolError.scsiFailure(let status, _) = error {
+                if acknowledged == 0, case ProtocolError.scsiFailure(let status, _) = error {
                     outcome = .failedResponse(status)
                 } else {
                     outcome = .indeterminate
@@ -710,11 +906,11 @@ public final class RemoteDisk: Sendable {
 
     private func executeSynchronization(
         _ command: SCSICommand, kind: IODiagnostics.Detail, trace: IODiagnostics.Trace?,
-        origin: DiagnosticOrigin?
+        origin: DiagnosticOrigin?, expectedEpoch: UInt64? = nil
     ) async throws -> SCSIResult {
         try await IODiagnostics.backend(kind, trace: trace) { attempt in
             do {
-                let result = try await self.executeBlock(command)
+                let result = try await self.executeBlock(command, expectedEpoch: expectedEpoch)
                 guard result.residualCount == 0, result.data.isEmpty else {
                     throw ProtocolError.malformed("synchronization completion")
                 }
@@ -783,11 +979,24 @@ public final class RemoteDisk: Sendable {
     /// `deviceChanged` receives the original failure when a retry is refused because the
     /// device no longer matches the one opened. A write or synchronization caller already
     /// retains every failure it receives; a read caller must retain this one itself.
+    /// `expectedEpoch` pins the command to that connection epoch (ESTALE before sending
+    /// otherwise). The reserved and fixed-session reservation paths never reconnect.
     private func executeBlock(
-        _ command: SCSICommand, output: Data = Data(),
-        deviceChanged: (any Error) -> Void = { _ in }
+        _ command: SCSICommand, output: Data = Data(), priorRefusals: Int = 0,
+        expectedEpoch: UInt64? = nil, deviceChanged: (any Error) -> Void = { _ in }
     ) async throws -> SCSIResult {
         let tracking = Self.leavesMediumUnchanged(command) ? nil : coverage
+        if let reservation = mountReservation.withLock({ $0 }) {
+            guard await connection.admitsCommands else { throw POSIXError(.EIO) }
+            let generation = tracking?.beginMutation(epoch: 0)
+            defer { if let generation { coverage.endMutation(generation) } }
+            do {
+                return try await reservation.execute(command, output: output)
+            } catch {
+                await connection.failStop(error)
+                throw error
+            }
+        }
         if let access = reservedAccess {
             // The reserved path has its own recovery; never retry beneath it.
             let generation = tracking?.beginMutation(epoch: 0)
@@ -796,7 +1005,8 @@ public final class RemoteDisk: Sendable {
                 command, output: output, access: access, generation: access.generation)
         }
         return try await executeRetryingUnexecuted(
-            command, output: output, tracking: tracking, deviceChanged: deviceChanged)
+            command, output: output, tracking: tracking, priorRefusals: priorRefusals,
+            expectedEpoch: expectedEpoch, deviceChanged: deviceChanged)
     }
 
     /// READ (10, 16) and SYNCHRONIZE CACHE (10, 16).
@@ -862,18 +1072,23 @@ public final class RemoteDisk: Sendable {
     /// command does, instead of reaching the old connection again.
     private func executeRetryingUnexecuted(
         _ command: SCSICommand, output: Data, tracking coverage: SynchronizationCoverage?,
+        priorRefusals: Int, expectedEpoch: UInt64? = nil,
         deviceChanged: (any Error) -> Void
     ) async throws -> SCSIResult {
         var window: (end: Duration, epoch: UInt64)?
-        var attempt = 1
+        var attempt = priorRefusals + 1
         while true {
             do {
-                return try await connection.execute(command, output: output, tracking: coverage)
+                return try await connection.execute(
+                    command, output: output, tracking: coverage, expectedEpoch: expectedEpoch)
+            } catch var smaller as RecoveringSession.TransferLimit {
+                smaller.priorRefusals = attempt - 1
+                throw smaller
             } catch {
-                guard attempt < Self.unexecutedAttemptLimit,
-                    let condition = Self.unexecuted(error, command: command),
-                    !Task.isCancelled, await connection.admitsCommands
+                guard let condition = Self.unexecuted(error, command: command),
+                    await connection.admitsCommands
                 else { throw error }
+                let retryAvailable = attempt < Self.unexecutedAttemptLimit
                 let epoch = await connection.epoch
                 if window == nil || window?.epoch != epoch {
                     window = (retryClock.elapsed + Self.unexecutedRetryWindow, epoch)
@@ -881,8 +1096,8 @@ public final class RemoteDisk: Sendable {
                 switch condition {
                 case .unitAttention(let sense):
                     if Self.mayHaveChangedDevice(sense) {
-                        // Shared with every reconnection: the opening's own queries. A lost
-                        // connection here is recovered, and the next login revalidates.
+                        // The attention is consumed even on the last attempt. Verify the
+                        // attachment before the gate can admit the next caller.
                         switch await connection.revalidateAfterAttention(sense, for: command) {
                         case .unchanged, .connectionLost: window = nil
                         case .changed:
@@ -892,13 +1107,16 @@ public final class RemoteDisk: Sendable {
                         }
                     }
                 case .busy, .failedRead:
+                    guard retryAvailable, !Task.isCancelled else { throw error }
                     let end = window?.end ?? retryClock.elapsed
                     let wake = retryClock.elapsed + Self.busyBackoff[attempt - 1]
                     guard wake < end else { throw error }
                     do { try await retryClock.sleep(until: wake) } catch { throw error }
                 }
                 if let end = window?.end, retryClock.elapsed >= end { throw error }
-                guard !Task.isCancelled, await connection.admitsCommands else { throw error }
+                guard retryAvailable, !Task.isCancelled, await connection.admitsCommands else {
+                    throw error
+                }
                 attempt += 1
             }
         }

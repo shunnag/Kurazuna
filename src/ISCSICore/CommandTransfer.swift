@@ -13,7 +13,15 @@ public enum TransferProgress: Sendable, Equatable {
 
 /// One ordered ERL-0 task. A write is acknowledged only by a successful SCSI status.
 public struct CommandTransfer: Sendable {
+    /// The SCSI Command PDU's ATTR field (RFC 7143 §11.3.1.1).
+    public enum TaskAttribute: UInt8, Sendable {
+        case simple = 1
+        /// Enabled only after every command ahead of it in the task set has completed.
+        case ordered = 2
+    }
+
     private let command: SCSICommand
+    private let attribute: TaskAttribute
     private let lun: LogicalUnit
     private let taskTag: UInt32
     private let output: Data
@@ -27,7 +35,8 @@ public struct CommandTransfer: Sendable {
 
     public init(
         command: SCSICommand, lun: LogicalUnit, taskTag: UInt32, output: Data = Data(),
-        maximumSegmentLength: Int = 8192, maximumBurstLength: Int = 262_144
+        maximumSegmentLength: Int = 8192, maximumBurstLength: Int = 262_144,
+        attribute: TaskAttribute = .simple
     ) throws {
         guard taskTag != UInt32.max,
             (512...PDU.maximumDataLength).contains(maximumSegmentLength),
@@ -36,6 +45,7 @@ public struct CommandTransfer: Sendable {
                 ? output.count == Int(command.transferLength) : output.isEmpty
         else { throw ProtocolError.malformed("SCSI transfer configuration") }
         self.command = command
+        self.attribute = attribute
         self.lun = lun
         self.taskTag = taskTag
         self.output = output
@@ -48,7 +58,7 @@ public struct CommandTransfer: Sendable {
     {
         var header = Array(repeating: UInt8(0), count: 48)
         header[0] = 0x01
-        header[1] = 0x81  // Final; SIMPLE task attribute.
+        header[1] = 0x80 | attribute.rawValue  // Final; the task attribute.
         if command.direction == .read { header[1] |= 0x40 }
         if command.direction == .write { header[1] |= 0x20 }
         header.replaceSubrange(8..<16, with: lun.wireBytes)

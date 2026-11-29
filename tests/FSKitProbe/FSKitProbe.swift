@@ -118,6 +118,35 @@ struct FSKitProbe {
             .resolvingSymlinksInPath()
         try validateRoot(root, nonce: nonce)
         let mode = arguments[1]
+        if mode == "--hold-lio-fault-bridge", arguments.count == 5 {
+            try await preflight()
+            try await GeometryFixture.holdFaultBridge(arguments[2], root: root, nonce: nonce)
+            return
+        }
+        if mode == "--pilot-mounted-pair", arguments.count == 5 {
+            let device = arguments[2]
+            guard device.hasPrefix("/dev/disk"), !device.dropFirst(9).isEmpty,
+                device.dropFirst(9).utf8.allSatisfy({ (48...57).contains($0) }),
+                try FixtureFileSystem.manifest(at: root).companionExFAT == true
+            else { throw Failure("Expected an owned two-partition test disk") }
+            let volumes = GeometryFixture.partitionLabels(nonce).map {
+                URL(fileURLWithPath: "/Volumes/" + $0, isDirectory: true)
+            }
+            let disk = DiskAttachment(device: device, volumeURLs: volumes)
+            let primary = try await GeometryFixture.checkPartitionPair(
+                disk, root: root, nonce: nonce, readOnly: true)
+            guard
+                try Data(contentsOf: primary.appendingPathComponent("FSKit-validation.txt"))
+                    == marker(nonce)
+            else { throw Failure("Primary 4Kn partition marker differs") }
+            return
+        }
+        if mode == "--pilot-mounted-fullsync", arguments.count == 5 {
+            try GeometryFixture.writeMounted(
+                root: root, volume: URL(fileURLWithPath: arguments[2], isDirectory: true),
+                nonce: nonce, expected: marker(nonce), contents: writtenData(nonce))
+            return
+        }
         if ["--app-credentials-check", "--app-credentials-missing"].contains(mode),
             arguments.count == 5
         {
@@ -390,7 +419,12 @@ struct FSKitProbe {
                     let connected = try await owner.connect(descriptor)
                     try await owner.eject(connected.id)
                     throw Failure("Unsupported writable geometry was accepted")
-                } catch AttachmentError.readOnlyGeometryRequired {
+                } catch let error as AttachmentError
+                    where [
+                        .readOnlyGeometryRequired, .readOnlyHFSPlusRequired,
+                        .readOnlyContentRequired,
+                    ].contains(error)
+                {
                     guard await owner.disks.isEmpty,
                         !(try await DiskImages().inventory()).imagePaths.contains(where: {
                             $0.hasPrefix(root.appendingPathComponent("Mounts").path + "/")
@@ -398,8 +432,15 @@ struct FSKitProbe {
                     else {
                         throw Failure("Refused writable geometry left a connection record")
                     }
+                    // True 4Kn names its reason: Mac OS Extended, or other unsupported contents.
+                    // A runner that knows the fixture pins the reason it expects.
+                    if let expected = ProcessInfo.processInfo.environment[
+                        "ISCSI_TEST_EXPECTED_REFUSAL"], expected != "\(error)"
+                    {
+                        throw Failure("Refused for \(error), expected \(expected)")
+                    }
                     print(
-                        "PASS: larger-sector write connection refused before device creation; bridge normally ejected"
+                        "PASS: larger-sector write connection refused before device creation (\(error)); bridge normally ejected"
                     )
                 }
             case "--opaque-loopback":
@@ -1484,8 +1525,8 @@ struct FSKitProbe {
             let record = try await coordinator.connect(descriptor(readOnly: readOnly))
             try verifyBridgeMountMode(record)
             if ProcessInfo.processInfo.environment["ISCSI_TEST_GEOMETRY_RUNTIME"] == "1" {
-                guard readOnly, let attachment = record.attachment else {
-                    throw Failure("Read-only geometry checkpoint requires an attached disk")
+                guard let attachment = record.attachment else {
+                    throw Failure("Native geometry check requires an attached disk")
                 }
                 let data = try await SystemCommand.run(
                     "/usr/sbin/diskutil", arguments: ["info", "-plist", attachment.device])
@@ -1494,17 +1535,23 @@ struct FSKitProbe {
                 let prefix = try file.read(upToCount: DiskImageGeometry.prefixByteCount) ?? Data()
                 try file.close()
                 let size = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize!
+                let lunBlockSize = try sourceBlockSize(
+                    at: record.bridgeURL.appendingPathComponent("Disk.img"))
                 let expected = try DiskImageGeometry.blockSize(
                     prefix: prefix, byteCount: UInt64(size),
-                    sourceBlockSize: sourceBlockSize(
-                        at: record.bridgeURL.appendingPathComponent("Disk.img")))
+                    sourceBlockSize: lunBlockSize)
                 guard
+                    lunBlockSize == 4096, expected == 4096,
                     let info = try PropertyListSerialization.propertyList(from: data, format: nil)
                         as? [String: Any], info["DeviceBlockSize"] as? Int == Int(expected),
-                    info["TotalSize"] as? Int == size, info["WritableMedia"] as? Bool == false
-                else { throw Failure("Native read-only geometry differs from the source") }
-                print("FSKIT_DEVICE_GEOMETRY bytes=\(size) blockSize=\(expected) readOnly=true")
-                try checkpoint("connected-geometry")
+                    info["TotalSize"] as? Int == size, info["WritableMedia"] as? Bool == !readOnly
+                else {
+                    throw Failure("Native 4Kn geometry or write access differs from the source")
+                }
+                print(
+                    "FSKIT_DEVICE_GEOMETRY bytes=\(size) blockSize=\(expected) readOnly=\(readOnly)"
+                )
+                if readOnly { try checkpoint("connected-geometry") }
             }
             if ProcessInfo.processInfo.environment["ISCSI_TEST_BULK_ATTRIBUTES"] == "1" {
                 try checkpoint("before-bulk-attributes")
@@ -1520,9 +1567,21 @@ struct FSKitProbe {
                 "FSKIT_BRIDGE_SPACE blocks=\(bridgeSpace.f_blocks) free=\(bridgeSpace.f_bfree) available=\(bridgeSpace.f_bavail)"
             )
             guard record.connectionState == .connected, !record.needsCleanup,
-                record.attachment?.volumeURLs.count == 1,
-                let volume = record.attachment?.volumeURLs.first
+                let mounted = record.attachment
             else { throw Failure("FSKit-backed fixture volume was not connected") }
+            let volume: URL
+            if try FixtureFileSystem.manifest(at: root).companionExFAT == true {
+                guard readOnly else {
+                    throw Failure("The two-partition fixture requires a read-only connection")
+                }
+                volume = try await GeometryFixture.checkPartitionPair(
+                    mounted, root: root, nonce: nonce, readOnly: true)
+            } else {
+                guard mounted.volumeURLs.count == 1, let only = mounted.volumeURLs.first else {
+                    throw Failure("Expected a single mounted fixture volume")
+                }
+                volume = only
+            }
             try FixtureFileSystem.verifySpace(of: volume, at: root, readOnly: readOnly)
             try HandlerControlProbe.captureIfRequested(
                 root: root, image: record.bridgeURL.appendingPathComponent("Disk.img"),

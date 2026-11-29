@@ -26,6 +26,8 @@ public struct DiskAttachmentIdentity: Sendable, Equatable {
 public struct ForcedReleaseIdentity: Sendable, Equatable {
     /// The inner disk image, if it was still attached.
     public let image: DiskAttachmentIdentity?
+    let fileView: FileViewMounts.Observation?
+    let native: NativeSCSIReleaseIdentity?
     /// Whether the outer bridge was mounted. A test backend that doesn't distinguish
     /// this reports it as mounted.
     let bridgeMounted: Bool
@@ -39,11 +41,22 @@ public struct ForcedReleaseIdentity: Sendable, Equatable {
 
     init(
         image: DiskAttachmentIdentity?, bridgeMounted: Bool,
-        bridgeResource: BlockMountResources.ForceIdentity?
+        bridgeResource: BlockMountResources.ForceIdentity?,
+        fileView: FileViewMounts.Observation? = nil
     ) {
         self.image = image
+        self.fileView = fileView
+        native = nil
         self.bridgeMounted = bridgeMounted
         self.bridgeResource = bridgeResource
+    }
+
+    init(native: NativeSCSIReleaseIdentity) {
+        fileView = nil
+        self.native = native
+        image = nil
+        bridgeMounted = false
+        bridgeResource = nil
     }
 }
 
@@ -53,9 +66,10 @@ public struct ForceEjectionRequest: Identifiable, Sendable, Equatable {
     public let id: UUID
     public let diskID: UUID
     public let displayName: String
-    /// The connection to the server was interrupted, closed, or couldn't be read when the
-    /// confirmation was prepared. A change in either direction requires a new confirmation.
+    /// I/O was not connected when the confirmation was prepared. A native disk can also
+    /// reach this state after a failed write while the server is still reachable.
     public let reportsLostConnection: Bool
+    public var isNativeDisk: Bool { release.native != nil }
     let descriptor: ConnectionDescriptor
     let bridgeURL: URL
     let release: ForcedReleaseIdentity

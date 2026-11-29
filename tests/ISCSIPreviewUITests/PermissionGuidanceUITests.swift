@@ -15,8 +15,8 @@ final class PermissionGuidanceUITests: XCTestCase {
         launchPreview(app)
         let title =
             japanese
-            ? "Kurazuna Developmentのディスク接続を許可"
-            : "Allow Kurazuna Development to Connect Disks"
+            ? "Kurazuna Developmentのファイルシステム機能拡張はオフです"
+            : "The Kurazuna Development File System Extension Is Off"
         let message =
             japanese
             ? "“システム設定”＞“一般”＞“ログイン項目と機能拡張”で“カテゴリ別”をクリックし、“ファイルシステム機能拡張”でKurazuna Developmentをオンにしてください。"
@@ -28,8 +28,11 @@ final class PermissionGuidanceUITests: XCTestCase {
                 NSPredicate(format: "value == %@ OR label == %@", message, message)
             ).firstMatch.exists)
         XCTAssertFalse(
-            app.staticTexts[japanese ? "Kurazunaのディスク接続を許可" : "Allow Kurazuna to Connect Disks"]
-                .exists)
+            app.staticTexts[
+                japanese
+                    ? "Kurazunaのファイルシステム機能拡張はオフです" : "The Kurazuna File System Extension Is Off"
+            ]
+            .exists)
         XCTAssertTrue(app.buttons[japanese ? "システム設定を開く" : "Open System Settings"].isEnabled)
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name =

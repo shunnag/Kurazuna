@@ -501,3 +501,19 @@ func anIdentificationPageRejectedAsAnIllegalRequestMeansNoNames(_ response: UInt
     #expect(await session.state == .ready)
     await session.close()
 }
+
+@Test func mountReservationRequiresOneUnambiguousRelativeTargetPort() throws {
+    func page(_ descriptors: [UInt8]) -> Data {
+        Data([0, 0x83, 0, UInt8(descriptors.count)] + descriptors)
+    }
+    let port: [UInt8] = [0x51, 0x94, 0, 4, 0, 0, 0, 7]
+    let other: [UInt8] = [0x51, 0x94, 0, 4, 0, 0, 0, 8]
+    let lu: [UInt8] = [1, 3, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8]
+    #expect(try MountWriteReservation.relativePort(in: page(lu + port)) == 7)
+    #expect(try MountWriteReservation.relativePort(in: page(port + port)) == 7)
+    for bytes in [lu, port + other, Array(port.dropLast()), [1, 0x14, 0, 4, 0, 0, 0, 0]] {
+        #expect(throws: ProtocolError.self) {
+            try MountWriteReservation.relativePort(in: page(bytes))
+        }
+    }
+}

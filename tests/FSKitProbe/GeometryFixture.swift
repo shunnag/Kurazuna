@@ -9,6 +9,41 @@ import ISCSIPlatform
 enum GeometryFixture {
     static let byteCount = 512 * 1_048_576
 
+    /// Holds only the outer FSKit mount. The caller checks the complete seed before
+    /// attaching Disk.img and detaches that image before acknowledging the checkpoint.
+    static func holdFaultBridge(_ source: String, root: URL, nonce: UUID) async throws {
+        guard let url = URL(string: source) else { throw ProtocolError.invalidState }
+        let descriptor = try ConnectionDescriptor(resourceURL: url)
+        let prefix = "iqn.2026-10.dev.soba:lio-"
+        let suffix = String(descriptor.targetName.dropFirst(prefix.count))
+        guard descriptor.portal.host == "127.0.0.1", descriptor.mountID == nonce,
+            descriptor.targetName == prefix + suffix, UUID(uuidString: suffix) != nil,
+            descriptor.initiatorName == prefix + "probe-" + suffix,
+            descriptor.lun == (try LogicalUnit(0)), descriptor.imagePresentation == .raw,
+            !descriptor.readOnly, descriptor.chapUsername == nil,
+            Bundle.main.object(forInfoDictionaryKey: "ISCSIUsesBlockResources") as? Bool == true
+        else { throw ProtocolError.malformed("expected disposable LIO block-resource fixture") }
+
+        let backend = SystemAttachmentBackend(root: root.appendingPathComponent("Mounts"))
+        let bridge = try await backend.bridgeURL(for: nonce)
+        do {
+            try await backend.mountBridge(descriptor, at: bridge)
+            try validateImage(bridge.appendingPathComponent("Disk.img"))
+            try FSKitProbe.checkpoint("fault-bridge-mounted")
+        } catch {
+            try await backend.unmountBridge(descriptor, at: bridge)
+            throw error
+        }
+        do {
+            try await backend.unmountBridge(descriptor, at: bridge)
+        } catch {
+            let identity = try await backend.forcedReleaseIdentity(
+                nil, descriptor: descriptor, bridgeURL: bridge)
+            try await backend.forceReleaseBridge(
+                identity, descriptor: descriptor, bridgeURL: bridge)
+        }
+    }
+
     static func validateImage(_ image: URL, requireGPT: Bool = true) throws {
         guard image.resolvingSymlinksInPath().path == image.path,
             try image.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]).isRegularFile
@@ -205,6 +240,7 @@ enum GeometryFixture {
 
     static func prepare(root: URL, nonce: UUID, marker: Data) async throws {
         let format = try FixtureFileSystem.at(root)
+        let paired = try FixtureFileSystem.manifest(at: root).companionExFAT == true
         let image = root.appendingPathComponent(format.imageName)
         guard !FileManager.default.fileExists(atPath: image.path),
             FileManager.default.createFile(
@@ -225,16 +261,25 @@ enum GeometryFixture {
                 format == .hfsPlus
                 ? (FixtureFileSystem.usesPlainHFSGeometryControl ? "HFS+" : "JHFS+")
                 : format.displayName
+            let labels = partitionLabels(nonce)
+            var layout = [nativeFormat, labels[0], paired ? "128MiB" : "100%"]
+            if paired { layout += ["ExFAT", labels[1], "0b"] }
             _ = try await SystemCommand.run(
                 "/usr/sbin/diskutil",
-                arguments: [
-                    "partitionDisk", attachment.device, "GPT", nativeFormat,
-                    "G4K" + nonce.uuidString.prefix(8), "100%",
-                ], timeout: 120)
+                arguments: ["partitionDisk", attachment.device, "GPT"] + layout, timeout: 120)
             guard let current = try await images.inventory().attachment(at: image),
-                current.device == attachment.device, current.volumeURLs.count == 1,
-                let volume = current.volumeURLs.first
+                current.device == attachment.device
             else { throw AttachmentError.invalidImageResponse }
+            let volume: URL
+            if paired {
+                volume = try await checkPartitionPair(
+                    current, root: root, nonce: nonce, readOnly: false)
+            } else {
+                guard current.volumeURLs.count == 1, let only = current.volumeURLs.first else {
+                    throw AttachmentError.invalidImageResponse
+                }
+                volume = only
+            }
             try format.verifyVolume(volume, readOnly: false)
             let markerURL = volume.appendingPathComponent("FSKit-validation.txt")
             try marker.write(to: markerURL)
@@ -257,6 +302,163 @@ enum GeometryFixture {
             }
             throw error
         }
+    }
+
+    static func partitionLabels(_ nonce: UUID) -> [String] {
+        ["G4K", "X4K"].map { $0 + nonce.uuidString.prefix(8) }
+    }
+
+    /// Both direct partitions must keep their GPT identities when the disk is exported and mounted again.
+    static func checkPartitionPair(_ disk: DiskAttachment, root: URL, nonce: UUID, readOnly: Bool)
+        async throws -> URL
+    {
+        let labels = partitionLabels(nonce)
+        guard disk.volumeURLs.count == 2,
+            let first = disk.volumeURLs.first(where: { $0.lastPathComponent == labels[0] }),
+            let second = disk.volumeURLs.first(where: { $0.lastPathComponent == labels[1] })
+        else {
+            throw ProtocolError.malformed(
+                "expected both named 4Kn data volumes: \(disk.volumeURLs)")
+        }
+
+        struct Partition: Codable, Equatable {
+            let label: String
+            let guid: UUID
+            let offset: UInt64
+        }
+        var partitions: [Partition] = []
+        for (url, format) in [(first, FixtureFileSystem.hfsPlus), (second, .exfat)] {
+            try format.verifyVolume(url, readOnly: readOnly)
+            let data = try await SystemCommand.run(
+                "/usr/sbin/diskutil", arguments: ["info", "-plist", url.path])
+            guard
+                let info = try PropertyListSerialization.propertyList(from: data, format: nil)
+                    as? [String: Any],
+                info["MountPoint"] as? String == url.path,
+                info["ParentWholeDisk"] as? String == String(disk.device.dropFirst(5)),
+                info["DeviceBlockSize"] as? Int == 4096, let id = info["DiskUUID"] as? String,
+                let guid = UUID(uuidString: id),
+                let offset = info["PartitionMapPartitionOffset"] as? UInt64, offset > 0,
+                offset.isMultiple(of: 4096)
+            else { throw ProtocolError.malformed("4Kn partition device or identity") }
+            partitions.append(Partition(label: url.lastPathComponent, guid: guid, offset: offset))
+        }
+        guard partitions[0].guid != partitions[1].guid, partitions[0].offset < partitions[1].offset
+        else {
+            throw ProtocolError.malformed("independent 4Kn data partitions")
+        }
+        let reference = root.appendingPathComponent("PreparedPartitions.json")
+        let companionFile = second.appendingPathComponent("FSKit-validation.txt")
+        let contents = Data("ExFAT companion \(nonce.uuidString)\n".utf8)
+        if readOnly {
+            guard
+                try JSONDecoder().decode([Partition].self, from: Data(contentsOf: reference))
+                    == partitions,
+                try Data(contentsOf: companionFile) == contents
+            else {
+                throw ProtocolError.malformed("4Kn partition identity or companion marker differs")
+            }
+            try JSONEncoder().encode(partitions).write(
+                to: root.appendingPathComponent("MountedPartitions.json"),
+                options: .withoutOverwriting)
+        } else {
+            try contents.write(to: companionFile, options: .withoutOverwriting)
+            try JSONEncoder().encode(partitions).write(to: reference, options: .withoutOverwriting)
+        }
+        return first
+    }
+
+    static func writeMounted(root: URL, volume: URL, nonce: UUID, expected: Data, contents: Data)
+        throws
+    {
+        let environment = ProcessInfo.processInfo.environment
+        let progress: ((String) -> Void)? =
+            environment["ISCSI_TEST_PILOT_FILE_PROGRESS"] == "1"
+            ? { RecoveryProbe.emit("FILE_STAGE", ["stage": $0, "fixture": nonce.uuidString]) } : nil
+        progress?("verify-mounted-directory")
+        let format = try FixtureFileSystem.at(root)
+        var opened = stat()
+        var current = stat()
+        let label = "G4K" + nonce.uuidString.prefix(8)
+        let validMountName =
+            volume.lastPathComponent.range(
+                of: "^" + label + "( [0-9]+)?\\z", options: .regularExpression) != nil
+        var mountInfo = statfs()
+        guard volume.deletingLastPathComponent().path == "/Volumes", validMountName,
+            let fd = environment["ISCSI_TEST_VERIFIED_VOLUME_FD"].flatMap(Int32.init), fd > 2,
+            fstat(fd, &opened) == 0, lstat(volume.path, &current) == 0,
+            opened.st_mode & S_IFMT == S_IFDIR, opened.st_dev == current.st_dev,
+            opened.st_ino == current.st_ino,
+            fstatfs(fd, &mountInfo) == 0,
+            withUnsafeBytes(
+                of: &mountInfo.f_mntonname,
+                {
+                    String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+                }) == volume.path,
+            environment["ISCSI_TEST_SYNC_BOUNDARY_SCOPE"] == "full-only",
+            let operation = SynchronizationBoundaryProbe.mode,
+            ["create", "grow", "overwrite", "shrink"].contains(operation)
+        else { throw ProtocolError.malformed("verified fixture mount is required") }
+        progress?("open-fixture-marker")
+        let markerFD = openat(
+            fd, "FSKit-validation.txt", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard markerFD >= 0 else { throw ProtocolError.malformed("fixture marker is missing") }
+        let file = FileHandle(fileDescriptor: markerFD, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        progress?("read-fixture-marker")
+        guard fstat(markerFD, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+            info.st_dev == opened.st_dev, info.st_size == expected.count,
+            try file.read(upToCount: expected.count + 1) == expected
+        else { throw ProtocolError.malformed("mounted fixture marker differs") }
+        progress?("verify-volume")
+        try format.verifyVolume(volume, readOnly: false)
+        func copyLocalImage() throws {
+            let image = root.appendingPathComponent(format.imageName)
+            guard clonefile(image.path, root.appendingPathComponent("Stable.img").path, 0) == 0
+            else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+        var journalRead: (() throws -> Data)?
+        var copyImage = environment["ISCSI_TEST_PILOT_LOCAL_CLONE"] == "1" ? copyLocalImage : nil
+        let cloneFirst = environment["ISCSI_TEST_LOCAL_JOURNAL_ORDER"] == "clone-first"
+        var cloneDirectory: Int32 = -1
+        defer { if cloneDirectory >= 0 { close(cloneDirectory) } }
+        if let value = environment["ISCSI_TEST_LOCAL_JOURNAL_FD"] {
+            let image = root.appendingPathComponent(format.imageName)
+            var backing = stat()
+            var pathInfo = stat()
+            guard environment["ISCSI_TEST_PILOT_LOCAL_CLONE"] == "1",
+                let descriptor = Int32(value), descriptor > 2, descriptor != fd,
+                let offset = environment["ISCSI_TEST_LOCAL_JOURNAL_OFFSET"].flatMap(Int64.init),
+                fstat(descriptor, &backing) == 0, lstat(image.path, &pathInfo) == 0,
+                backing.st_mode & S_IFMT == S_IFREG, backing.st_dev == pathInfo.st_dev,
+                backing.st_ino == pathInfo.st_ino,
+                fcntl(descriptor, F_GETFL) & O_ACCMODE == O_RDONLY,
+                offset > 0, offset % 4096 == 0, offset <= backing.st_size - 48
+            else { throw ProtocolError.malformed("local journal observation descriptor") }
+            if cloneFirst {
+                cloneDirectory = open(root.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY)
+                guard cloneDirectory >= 0 else { throw POSIXError(.EIO) }
+                copyImage = {
+                    guard fclonefileat(descriptor, cloneDirectory, "Stable.img", 0) == 0 else {
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                }
+            }
+            journalRead = {
+                var header = Data(count: 48)
+                let count = header.withUnsafeMutableBytes {
+                    pread(descriptor, $0.baseAddress, $0.count, offset)
+                }
+                guard count == 48 else { throw POSIXError(.EIO) }
+                return header
+            }
+        }
+        try SynchronizationBoundaryProbe.run(
+            root: root, volume: volume, contents: contents, verifiedDirectory: fd,
+            postFullsyncCopy: copyImage, readLocalJournal: journalRead, cloneFirst: cloneFirst,
+            progress: progress,
+            checkpoint: {})
     }
 
     /// Local APFS-backed control. This observes the visible pre-close copy;

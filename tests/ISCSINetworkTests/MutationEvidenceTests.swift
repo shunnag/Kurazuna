@@ -322,3 +322,26 @@ func mutationRecoveryOverlapViewMatchesIndependentByteOracle(_ blockSize: UInt32
     #expect(journal.snapshot.generation == 0)
     #expect(journal.snapshot.intents.count == 1)
 }
+
+/// A pinned write withdrawn before it was executed leaves the evidence as if it never began,
+/// so a later recovery plan still sees contiguous, certain intents. Withdrawing anything but
+/// the pending write is a doubt, as an unknown finish is.
+@Test func aWithdrawnWriteLeavesTheEvidenceAsIfItNeverBegan() throws {
+    let journal = MutationEvidenceJournal(byteCount: 4096, blockSize: 512)
+    let kept = journal.beginWrite(offset: 0, payload: Data(repeating: 1, count: 512))
+    journal.finishWrite(kept, outcome: .fullyAcknowledged)
+    let before = journal.snapshot
+    let withdrawn = journal.beginWrite(offset: 512, payload: Data(repeating: 2, count: 512))
+    journal.withdrawWrite(withdrawn)
+    var after = journal.snapshot
+    after.seal = before.seal
+    #expect(after == before)
+    let resent = journal.beginWrite(offset: 512, payload: Data(repeating: 2, count: 512))
+    #expect(resent == withdrawn)
+    journal.finishWrite(resent, outcome: .fullyAcknowledged)
+    let evidence = journal.snapshot
+    #expect(evidence.outcomesCertain && evidence.coverageComplete && evidence.pendingWrite == nil)
+    #expect(evidence.intents.map(\.sequence) == [1, 2])
+    journal.withdrawWrite(resent)
+    #expect(!journal.snapshot.outcomesCertain)
+}

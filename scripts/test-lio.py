@@ -25,6 +25,7 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
+FILE_OPERATION_INITIAL_BYTES = {"create": 0, "grow": 4096, "overwrite": 65573, "shrink": 131149}
 spec = importlib.util.spec_from_file_location("fskit_fixture", ROOT / "scripts/test-fskit.py")
 fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
@@ -34,6 +35,10 @@ large_spec.loader.exec_module(large_fixture)
 geometry_spec = importlib.util.spec_from_file_location("lio_geometry_fixture", ROOT / "tests/LIO/geometry_fixture.py")
 geometry_fixture = importlib.util.module_from_spec(geometry_spec)
 geometry_spec.loader.exec_module(geometry_fixture)
+journal_spec = importlib.util.spec_from_file_location(
+    "local_hfs_journal", ROOT / "tests/NativeSCSIPilot/Checks/local_hfs_journal.py")
+journal = importlib.util.module_from_spec(journal_spec)
+journal_spec.loader.exec_module(journal)
 history_spec = importlib.util.spec_from_file_location("lio_history", ROOT / "scripts/lio-history.py")
 history_module = importlib.util.module_from_spec(history_spec)
 history_spec.loader.exec_module(history_module)
@@ -267,9 +272,11 @@ class WireAudit:
         self.lock = threading.Lock()
         self.condition = threading.Condition(self.lock)
         self.paused = False
+        self.allow_flush_during_pause = False
         self.pending_commands = 0
         self.writes = self.flushes = self.durable_writes = self.reads = 0
         self.acknowledged_writes = 0
+        self.last_mutation_reply_ns = None
         self.sessions = 0
         self.errors = []
         self.normal_digests = []
@@ -397,11 +404,9 @@ class WireAudit:
         transfer_tag = bytes(header[20:24])
         with self.lock:
             if to_target and opcode == 1:
-                # Finish already admitted writes and their natural cache flush, but do
-                # not admit another block request while copying the guest backstore.
                 admitted = self.condition.wait_for(
                     lambda: not self.paused or self.observation_disabled.is_set()
-                    or header[32] in (0x35, 0x91), timeout=20)
+                    or (self.allow_flush_during_pause and header[32] in (0x35, 0x91)), timeout=20)
                 assert admitted, "Snapshot admission pause exceeded its bound"
                 if self.observation_disabled.is_set():
                     return
@@ -478,6 +483,8 @@ class WireAudit:
                     return
                 result = connection["commands"].pop(tag, None)
                 if result is not None:
+                    if result[0] in (0x2A, 0x8A, 0x35, 0x91):
+                        self.last_mutation_reply_ns = time.monotonic_ns()
                     self.pending_commands -= 1
                 if result is not None and header[2] == 0 and header[3] == 0:
                     command, previous_writes = result
@@ -489,22 +496,43 @@ class WireAudit:
                 self.condition.notify_all()
 
     @contextmanager
-    def quiesce(self, timeout=8):
+    def quiesce(self, timeout=8, *, allow_flush=True):
+        """Pause new SCSI commands. A file-sync checkpoint must not admit a later cache flush."""
         with self.condition:
             assert not self.paused, "Snapshots cannot overlap"
             self.paused = True
+            self.allow_flush_during_pause = allow_flush
             self.condition.notify_all()
         try:
             with self.condition:
                 complete = self.condition.wait_for(
-                    lambda: self.pending_commands == 0 and self.durable_writes == self.writes,
+                    lambda: self.observation_disabled.is_set() or (
+                        self.pending_commands == 0 and (not allow_flush or self.durable_writes == self.writes)),
                     timeout=timeout)
+                if self.observation_disabled.is_set():
+                    raise RuntimeError("Wire observation stopped before the snapshot")
                 assert complete, "Admitted commands did not finish before the snapshot"
             yield
+            if self.observation_disabled.is_set():
+                raise RuntimeError("Wire observation stopped during the snapshot")
         finally:
             with self.condition:
                 self.paused = False
+                self.allow_flush_during_pause = False
                 self.condition.notify_all()
+
+    def snapshot_counters(self, *, file_return_ns=None):
+        with self.lock:
+            counters = dict(writes=self.writes, acknowledgedWrites=self.acknowledged_writes,
+                            durableWrites=self.durable_writes, flushes=self.flushes,
+                            pendingCommands=self.pending_commands, errors=len(self.device_errors),
+                            lastMutationReplyNS=self.last_mutation_reply_ns)
+            if file_return_ns is not None:
+                # Both timestamps must come from the same host's monotonic clock.
+                counters["mutationsCompletedByFileReturn"] = (
+                    self.pending_commands == 0 and self.last_mutation_reply_ns is not None
+                    and self.last_mutation_reply_ns < file_return_ns)
+            return counters
 
     def counters(self):
         with self.lock:
@@ -516,6 +544,9 @@ class WireAudit:
                         loginResults=[state.summary() for state in self.login_states],
                         digestChecks=dict(self.digest_checks),
                         observationDisabled=self.observation_disabled.is_set())
+
+    def send_observed_frame(self, destination, frame, connection, to_target):
+        destination.sendall(frame)
 
     def forward(self, source, destination, connection, to_target):
         pending = bytearray()
@@ -559,7 +590,7 @@ class WireAudit:
                         destination.sendall(pending)
                         pending.clear()
                         break
-                    destination.sendall(pending[:size])
+                    self.send_observed_frame(destination, pending[:size], connection, to_target)
                     del pending[:size]
                     if self.observation_disabled.is_set():
                         destination.sendall(pending)
@@ -712,9 +743,9 @@ class WireAudit:
 class HistoricalWireAudit(WireAudit):
     """Record fixture writes without hashing while a response is being forwarded."""
 
-    def __init__(self, seed, block_size=512):
+    def __init__(self, seed, block_size=512, *, maximum_commands=4096):
         super().__init__()
-        self.history = history_module.WireHistory(seed, block_size=block_size)
+        self.history = history_module.WireHistory(seed, block_size=block_size, maximum_commands=maximum_commands)
         self.connection_count = 0
 
     def observe(self, header, connection, to_target, body):
@@ -743,6 +774,130 @@ class HistoricalWireAudit(WireAudit):
         return result
 
 
+class HeldJournalAudit(HistoricalWireAudit):
+    """Stop the first write to the fixture journal header before target admission."""
+
+    def __init__(self, image):
+        super().__init__(image.read_bytes(), geometry_fixture.BLOCK_SIZE)
+        geometry = geometry_fixture.validate(image)
+        with image.open("rb") as seed:
+            self.offset, self.journal_bytes = journal.journal_location(seed.fileno(), geometry["diskGUID"])
+        self.armed = threading.Event()
+        self.held = threading.Event()
+        self.release = threading.Event()
+        self.gate = {}
+
+    def observe(self, header, connection, to_target, body):
+        if (self.armed.is_set() and not self.release.is_set() and to_target
+                and header[0] & 63 == 1 and header[32] in (0x2a, 0x8a)):
+            wide = header[32] == 0x8a
+            start = int.from_bytes(header[34:42] if wide else header[34:38], "big") * self.history.block_size
+            size = int.from_bytes(header[20:24], "big")
+            with self.lock:
+                if not self.held.is_set() and start <= self.offset < start + size:
+                    self.gate.update(arrivedNS=time.monotonic_ns(), connection=connection["historyConnection"],
+                                     tag=int.from_bytes(header[16:20], "big"), offset=self.offset)
+                    self.held.set()
+            if self.held.is_set() and not self.release.wait(15):
+                self.release.set()
+                raise TimeoutError("Journal admission gate expired before the guest snapshot")
+        super().observe(header, connection, to_target, body)
+
+    def capture_guest(self, vm, nonce, root, cutoff):
+        if not self.held.wait(4):
+            raise RuntimeError("No journal-header WRITE arrived while the file was open")
+        try:
+            with self.quiesce():
+                started = time.monotonic_ns()
+                assert cutoff <= started and self.gate["arrivedNS"] <= started
+                prefix = self.counters()
+                result = vm.configure("snapshot", nonce, capture_output=True, text=True, timeout=8)
+                finished = time.monotonic_ns()
+                assert not self.release.is_set() and not self.observation_disabled.is_set()
+                assert self.counters()["writes"] == prefix["writes"] == prefix["durableWrites"]
+                self.gate.update(fileReturnedNS=cutoff, copyStartedNS=started, copyFinishedNS=finished,
+                                 writes=prefix["writes"], guestSHA256=result.stdout.strip().splitlines()[-1])
+        finally:
+            self.gate["releasedNS"] = time.monotonic_ns()
+            self.release.set()
+        source = vm.staging + "/" + nonce + "-snapshot.img"
+        vm.copy(vm.name + ":" + source, root / "Stable.img")
+        vm.shell("rm", "--", source)
+        with (root / "Stable.img").open("rb") as image:
+            assert hashlib.file_digest(image, "sha256").hexdigest() == self.gate["guestSHA256"]
+
+    def verify_journal_change(self, root):
+        command, = [c for c in self.history.commands if c["connection"] == self.gate["connection"]
+                    and c["taskTag"] == self.gate["tag"] and c["opcode"] in (0x2a, 0x8a)]
+        assert command["good"] and self.gate["releasedNS"] <= command["commandObservedNS"]
+        with (root / "Stable.img").open("rb") as image:
+            image.seek(self.offset)
+            old = image.read(journal.HEADER)
+        updated = bytearray(old)
+        for frame in self.history.frames:
+            if frame["commandIndex"] != command["index"]:
+                continue
+            start = max(self.offset, frame["absoluteOffset"])
+            end = min(self.offset + journal.HEADER, frame["absoluteOffset"] + frame["length"])
+            if start < end:
+                source = frame["payloadOffset"] + start - frame["absoluteOffset"]
+                updated[start - self.offset:end - self.offset] = self.history.payloads[source:source + end - start]
+        before, after = (journal.decode(data, self.journal_bytes) for data in (old, bytes(updated)))
+        assert before["end"] != after["end"], "The held write did not move the journal end"
+        self.gate.update(command=command["index"], headerBefore=before, headerAfter=after)
+
+
+class DelayedFlushAudit(HistoricalWireAudit):
+    """Hold actual GOOD flush responses after recording the target's durable prefix."""
+
+    hold_seconds = 0.2
+
+    def observe(self, header, connection, to_target, body):
+        command = None
+        if not to_target and header[0] & 63 == 0x21 and header[2:4] == bytes(2):
+            key = (connection.get("historyConnection"), int.from_bytes(header[16:20], "big"))
+            with self.history.lock:
+                command = self.history.pending.get(key)
+        super().observe(header, connection, to_target, body)
+        if command and command["opcode"] in (0x35, 0x91):
+            connection["flushToHold"] = command
+
+    def send_observed_frame(self, destination, frame, connection, to_target):
+        command = None if to_target else connection.pop("flushToHold", None)
+        if command is None:
+            return super().send_observed_frame(destination, frame, connection, to_target)
+        assert frame[0] & 63 == 0x21 and int.from_bytes(frame[16:20], "big") == command["taskTag"]
+        if self.hold_seconds:
+            time.sleep(self.hold_seconds)
+        command["releaseStartedNS"] = time.monotonic_ns()
+        destination.sendall(frame)
+        command["releaseFinishedNS"] = time.monotonic_ns()
+
+    def held_replies(self):
+        assert time.get_clock_info("monotonic").implementation == "mach_absolute_time()"
+        rows = []
+        for commit in self.history.commits:
+            command = self.history.commands[commit["commandIndex"]]
+            observed = commit["responseObservedNS"]
+            releasing, released = command["releaseStartedNS"], command["releaseFinishedNS"]
+            assert command["opcode"] in (0x35, 0x91) and observed + int(self.hold_seconds * 1e9) <= releasing <= released
+            rows.append(dict(command=command["index"], connection=command["connection"], lun=command["rawLUN"],
+                             tag=command["taskTag"], writes=commit["writes"], requestedNS=command["commandObservedNS"],
+                             targetGoodNS=observed, releaseStartedNS=releasing, releaseFinishedNS=released))
+        assert rows and len(rows) == self.flushes and not self.errors and not self.observation_disabled.is_set()
+        return rows
+
+    def flush_report(self, boundary):
+        start, end = boundary["startedNS"], boundary["completedNS"]
+        assert 0 < start <= end and boundary["name"] == "file-fullfsync" and boundary["result"] == 0
+        rows = self.held_replies()
+        return dict(startedNS=start, completedNS=end, holdSeconds=self.hold_seconds, replies=rows,
+                    targetWritesAtReturn=max((r["writes"] for r in rows if r["targetGoodNS"] <= end), default=0),
+                    forwardedWritesAtReturn=max((r["writes"] for r in rows if r["releaseFinishedNS"] <= end), default=0),
+                    heldAcrossFileReturn=[r["command"] for r in rows if r["targetGoodNS"] <= end < r["releaseStartedNS"]],
+                    fullyInsideFileSync=[r["command"] for r in rows if start <= r["targetGoodNS"] <= r["releaseFinishedNS"] <= end])
+
+
 def expected_normal_digests(implementation, digest):
     if implementation == "tgt":
         policy = tgt_digest_policy.parse_policy(digest, legacy_single=True)
@@ -752,7 +907,100 @@ def expected_normal_digests(implementation, digest):
     return (digest == "CRC32C", digest == "CRC32C")
 
 
-def run_case(vm, probe, binary_dir, digest, chap, read_write, block_size, soak_seconds=None, file_system="apfs"):
+def single_fullsync_boundary(report, operation):
+    assert report["clock"] == "mach_absolute_time" and report["mode"] == operation
+    assert report["scope"] == "full-only" and report["fileHandleStillOpen"]
+    assert not report["initialFileSyncCalled"] and not report["volumeSyncCalled"]
+    assert report["fileWasPreviouslyPresent"] == (operation != "create")
+    assert report["truncateCalled"] is (operation == "shrink")
+    assert report["initialByteCount"] == FILE_OPERATION_INITIAL_BYTES[operation]
+    assert report["requestedByteCount"] == report["payloadBytes"] == 65573
+    boundary, = report["boundaries"]
+    assert boundary["name"] == "file-fullfsync" and boundary["result"] == boundary["errorCode"] == 0
+    assert 0 < boundary["startedNS"] <= boundary["completedNS"] <= time.monotonic_ns()
+    return boundary["completedNS"]
+
+
+def recover_4kn_file_boundaries(probe, root, nonce, operation, environment, final_image, final_sha256,
+                                *, selected_sha256=None):
+    """Cold-open both snapshots. A missing or truncated file at one boundary must not hide the other."""
+    def digest(path):
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+
+    first = root / "Stable.img"
+    report_path = root / "FileRecoveryBoundaries.json"
+    if report_path.exists() or fixture.resources_remain(root):
+        raise RuntimeError("Recovery requires a fresh result and a detached fixture")
+    if geometry_fixture.validate(first) != geometry_fixture.validate(final_image) or digest(final_image) != final_sha256:
+        raise RuntimeError("Post-detach snapshot geometry, disk identity or whole-image hash differs")
+    run([sys.executable, ROOT / "scripts/check-storage.py", "--required-gib", "3"])
+    post = root / ("iSCSI-FSKit-" + str(nonce) + "-post-detach")
+    post.mkdir(mode=0o700)
+    shutil.copyfile(root / "Fixture.json", post / "Fixture.json")
+    run(["/bin/cp", "-c", final_image, post / "Stable.img"])
+    results = {}
+    first_hash = digest(first) if selected_sha256 is None else selected_sha256
+    boundaries = (("firstFullsync", root, first_hash), ("afterDetach", post, final_sha256))
+
+    def cold_replay(folder, expected_hash, mode, env):
+        snapshot = folder / "Stable.img"
+        if digest(snapshot) != expected_hash:
+            raise RuntimeError("Cold recovery input differs from the recorded snapshot")
+        if any((folder / name).exists() for name in ("RecoveredFileState.json", "RecoveredFileBytes.bin", "Recovered.img")):
+            raise RuntimeError("Refusing to reuse an earlier recovery result")
+        with (folder / "ColdRecovery.log").open("x") as log:
+            result = subprocess.run([probe, mode, folder, str(nonce)], env=env, stdout=log,
+                                    stderr=subprocess.STDOUT, timeout=180)
+        state_path = folder / "RecoveredFileState.json"
+        state = json.loads(state_path.read_text()) if state_path.is_file() else None
+        detached = not fixture.resources_remain(folder)
+        unchanged = digest(snapshot) == expected_hash
+        matched = bool(result.returncode == 0 and state and state["mode"] == operation
+                       and state["actualByteCount"] == state["expectedByteCount"] == 65573
+                       and state["fullContentsMatch"] and state["actualSHA256"] == state["expectedSHA256"])
+        return dict(probeExit=result.returncode, snapshotSHA256=expected_hash,
+                    snapshotUnchanged=unchanged, detached=detached, fileState=state,
+                    verified=matched and unchanged and detached)
+
+    def record(boundary, result):
+        pending_report = report_path.with_suffix(".tmp")
+        pending_report.write_text(json.dumps(results, indent=2) + "\n")
+        pending_report.replace(report_path)
+        if not result["detached"] or not result["snapshotUnchanged"]:
+            raise RuntimeError(f"Recovery at {boundary} left an attachment or changed its input")
+
+    for boundary, folder, expected_hash in boundaries:
+        result = cold_replay(folder, expected_hash, "--validate-durable-fixture", environment)
+        results[boundary] = result
+        record(boundary, result)
+    failed = [key for key, value in results.items() if not value["verified"]]
+    if failed:
+        if json.loads((root / "Fixture.json").read_text()).get("fileSystem") == "hfsplus":
+            # Standard HFS+ preen runs on another copy. A successful preen must
+            # never replace an ordinary mount failure or change its acceptance.
+            env = dict(environment)
+            env.pop("ISCSI_TEST_ATTACH_METHOD", None)
+            for boundary, folder, expected_hash in boundaries:
+                if boundary not in failed:
+                    continue
+                run([sys.executable, ROOT / "scripts/check-storage.py", "--required-gib", "2"])
+                comparison = folder / ("iSCSI-FSKit-" + str(nonce) + "-standard-preen")
+                comparison.mkdir(mode=0o700)
+                shutil.copyfile(folder / "Fixture.json", comparison / "Fixture.json")
+                run(["/bin/cp", "-c", folder / "Stable.img", comparison / "Stable.img"])
+                result = cold_replay(comparison, expected_hash, "--validate-hfs-journal-recovery", env)
+                results[boundary]["standardPreen"] = result
+                record(boundary, result)
+        raise RuntimeError("4Kn file recovery failed at " + ", ".join(failed))
+    return results
+
+
+def run_case(vm, probe, binary_dir, digest, chap, read_write, block_size, soak_seconds=None, file_system="apfs",
+             native_4kn_write=False, file_operation=None, hold_flush_replies=False, hold_journal_write=False):
+    assert not file_operation or native_4kn_write
+    assert not hold_flush_replies or file_operation
+    assert not hold_journal_write or (file_system == "hfsplus" and file_operation == "grow" and not hold_flush_replies)
     expected_digests = expected_normal_digests(vm.implementation, digest)
     nonce = str(uuid.uuid4())
     parent = ROOT / "build/FSKitFixtures"
@@ -764,14 +1012,32 @@ def run_case(vm, probe, binary_dir, digest, chap, read_write, block_size, soak_s
     try:
         fixture.write_fixture_manifest(root, file_system)
         print(f"CASE: filesystem={file_system}, digest={digest}, block={block_size}, readWrite={read_write}, CHAP={chap}", flush=True)
-        run([probe, "--prepare-fixture", root, nonce])
+        if native_4kn_write:
+            assert chap and read_write and block_size == geometry_fixture.BLOCK_SIZE and not soak_seconds
+            local_geometry = dict(os.environ, ISCSI_TEST_ATTACH_METHOD="legacy-4k")
+            mutation = (dict(ISCSI_TEST_SYNC_BOUNDARIES=file_operation, ISCSI_TEST_SYNC_BOUNDARY_SCOPE="full-only")
+                        if file_operation else {})
+            if file_operation:
+                print("File operation before first F_FULLFSYNC:", file_operation, flush=True)
+            local_geometry.update(mutation)
+            run([probe, "--prepare-geometry-fixture", root, nonce], env=local_geometry, timeout=180)
+        else:
+            run([probe, "--prepare-fixture", root, nonce])
         image = root / fixture.FIXTURE_IMAGES[file_system]
+        if native_4kn_write:
+            geometry_fixture.validate(image)
+            print("Native 4Kn write path:", os.environ.get("ISCSI_TEST_ATTACH_METHOD", "product"), flush=True)
         original = hashlib.sha256(image.read_bytes()).hexdigest()
         vm.copy(image, vm.name + ":" + vm.staging + "/" + nonce + ".img")
         configured = True
-        vm.configure("setup", nonce, digest, "yes" if chap else "no", str(block_size), original)
+        vm.configure("setup-geometry" if native_4kn_write else "setup", nonce, digest,
+                     "yes" if chap else "no", str(block_size), original)
         vm.wait_for_target()
-        audit = HistoricalWireAudit(image.read_bytes(), block_size) if read_write and not soak_seconds else WireAudit()
+        history_type = DelayedFlushAudit if hold_flush_replies else HistoricalWireAudit
+        if hold_journal_write:
+            audit = HeldJournalAudit(image)
+        else:
+            audit = history_type(image.read_bytes(), block_size) if read_write and not soak_seconds else WireAudit()
 
         def counters(destination=None):
             if destination is not None:
@@ -815,9 +1081,37 @@ def run_case(vm, probe, binary_dir, digest, chap, read_write, block_size, soak_s
                                 os.environ.pop("ISCSI_SOAK_SECONDS", None)
                             else:
                                 os.environ["ISCSI_SOAK_SECONDS"] = previous
+                    elif file_operation:
+                        def select_boundary(phase, current):
+                            if hold_journal_write and phase == "before-filesystem-write":
+                                return
+                            assert phase == "sync-boundaries"
+                            report = json.loads((root / "SynchronizationBoundaries.json").read_text())
+                            cutoff = single_fullsync_boundary(report, file_operation)
+                            if hold_journal_write:
+                                audit.capture_guest(vm, nonce, root, cutoff)
+                            fixture.select_fullsync_snapshot(root, cutoff, current, audit.historical_snapshot,
+                                                             "WirePrefix.img" if hold_journal_write else "Stable.img")
+                            if hold_journal_write:
+                                selected = json.loads((root / "HistoricalSelection.json").read_text())["provenance"]
+                                assert (selected["selectedWrites"], selected["sha256"]) == (
+                                    audit.gate["writes"], audit.gate["guestSHA256"])
+
+                        test_env = dict(environment, ISCSI_TEST_GEOMETRY_RUNTIME="1", **mutation)
+                        if hold_journal_write:
+                            test_env["ISCSI_TEST_FILESYSTEM_TEXT"] = "1"
+                        try:
+                            fixture.run_mount_probe(arguments, counters, root, synchronization_boundaries=True,
+                                                    before_filesystem_write=audit.armed.set if hold_journal_write else None,
+                                                    after_checkpoint=select_boundary, environment=test_env)
+                        finally:
+                            if hold_journal_write:
+                                audit.release.set()
                     else:
                         fixture.run_mount_probe(arguments, counters, root,
-                                                historical_snapshot=audit.historical_snapshot)
+                                                historical_snapshot=audit.historical_snapshot,
+                                                environment=(dict(environment, ISCSI_TEST_GEOMETRY_RUNTIME="1")
+                                                             if native_4kn_write else None))
                 else:
                     run(arguments, timeout=180)
             except Exception:
@@ -825,7 +1119,6 @@ def run_case(vm, probe, binary_dir, digest, chap, read_write, block_size, soak_s
                 raise
         if read_write:
             validation = "--validate-soak-durable-fixture" if soak_seconds else "--validate-durable-fixture"
-            run([probe, validation, root, nonce])
             assert audit.writes > 0 and audit.flushes > 0
         else:
             assert audit.writes == 0
@@ -835,7 +1128,29 @@ def run_case(vm, probe, binary_dir, digest, chap, read_write, block_size, soak_s
         if isinstance(audit, HistoricalWireAudit):
             history = audit.history.export(root)
             assert hashlib.sha256((root / "Final.img").read_bytes()).hexdigest() == history["finalSHA256"]
+        if hold_journal_write:
+            audit.verify_journal_change(root)
+            (root / "HeldJournalWrite.json").write_text(json.dumps(audit.gate, indent=2) + "\n")
+        if hold_flush_replies:
+            sync = json.loads((root / "SynchronizationBoundaries.json").read_text())
+            single_fullsync_boundary(sync, file_operation)
+            delayed = audit.flush_report(sync["boundaries"][0])
+            delayed.update(target=vm.implementation, filesystem=file_system, operation=file_operation,
+                           fixture=nonce, finalSHA256=history["finalSHA256"])
+            (vm.logs / (nonce + "-held-flush.json")).write_text(json.dumps(delayed, indent=2) + "\n")
+            selected = json.loads((root / "HistoricalSelection.json").read_text())["provenance"]
+            assert delayed["forwardedWritesAtReturn"] == delayed["targetWritesAtReturn"] == selected["selectedWrites"], \
+                "Recovery snapshot includes writes whose flush reply was not yet forwarded at file return"
         assert (hashlib.sha256((root / "Final.img").read_bytes()).hexdigest() != original) == read_write
+        if native_4kn_write:
+            selected = json.loads((root / "HistoricalSelection.json").read_text())["provenance"]
+            operation = file_operation or "create"
+            recovery_env = dict(local_geometry, ISCSI_TEST_SYNC_BOUNDARIES=operation)
+            boundaries = recover_4kn_file_boundaries(probe, root, nonce, operation, recovery_env,
+                                                      root / "Final.img", history["finalSHA256"],
+                                                      selected_sha256=selected["sha256"])
+        elif read_write:
+            run([probe, validation, root, nonce])
         assert not fixture.resources_remain(root)
         if soak_seconds:
             assert audit.sessions == 4, "Soak session was unexpectedly reconnected"
@@ -845,17 +1160,23 @@ def run_case(vm, probe, binary_dir, digest, chap, read_write, block_size, soak_s
             report["wire"] = counters()
             (vm.logs / (nonce + "-soak.json")).write_text(json.dumps(report, indent=2) + "\n")
         report = dict(target=vm.implementation, filesystem=file_system, digest=digest, chap=chap,
-                      readWrite=read_write, blockSize=block_size, wire=counters(),
+                      readWrite=read_write, blockSize=block_size, native4KnWrite=native_4kn_write, wire=counters(),
                       deviceErrors=audit.device_errors)
+        if native_4kn_write:
+            report.update(fileOperation=operation, selection=selected, recovery=boundaries["firstFullsync"]["fileState"],
+                          fileRecoveryBoundaries=boundaries)
         (vm.logs / (nonce + "-case.json")).write_text(json.dumps(report, indent=2) + "\n")
         print(f"PASS: {vm.label}, {digest}, CHAP={chap}, RW={read_write}, block={block_size}, filesystem={file_system}: {counters()}", flush=True)
         succeeded = True
     finally:
         if not succeeded and audit is not None:
-            (vm.logs / (nonce + "-failure.json")).write_text(json.dumps(
-                dict(wire=audit.counters(), responseHeaders=audit.response_headers,
-                     deviceErrors=audit.device_errors,
-                     errors=[str(error) for error in audit.errors]), indent=2) + "\n")
+            failure = dict(target=vm.implementation, filesystem=file_system, native4KnWrite=native_4kn_write,
+                           fileOperation=file_operation, wire=audit.counters(), responseHeaders=audit.response_headers,
+                           deviceErrors=audit.device_errors, errors=[str(error) for error in audit.errors])
+            records = root / "FileRecoveryBoundaries.json"
+            if records.is_file():
+                failure["fileRecoveryBoundaries"] = json.loads(records.read_text())
+            (vm.logs / (nonce + "-failure.json")).write_text(json.dumps(failure, indent=2) + "\n")
         if fixture.resources_remain(root):
             vm.safe_to_stop = False
             print("Mounted fixture retained; recover before stopping VM:", root, nonce, flush=True)
@@ -872,6 +1193,8 @@ def run_case(vm, probe, binary_dir, digest, chap, read_write, block_size, soak_s
 
 def run_large_case(vm, probe, binary_dir, digest, chap, read_write, block_size=512):
     assert vm.implementation == "lio"
+    # The sparse fixture has no GUID partition map, so the product connects it read-only at
+    # 4096-byte sectors (DiskContentPolicy writes only APFS and ExFAT there).
     assert block_size in (512, 4096) and (block_size == 512 or not read_write)
     nonce = str(uuid.uuid4())
     parent = ROOT / "build/FSKitFixtures"
@@ -1069,9 +1392,12 @@ def run_large_filesystem(vm, probe, binary_dir, file_system):
 
 
 NATIVE_4KN_FILESYSTEMS = ("apfs", "exfat", "hfsplus")
-# Each filesystem is connected read-only, then a read-write connection is requested and must be
-# refused: the product attaches read-write only at 512-byte geometry (DiskImages.attachImage).
+# Each filesystem is connected read-only. The product writes true-4Kn media only when every
+# volume is APFS or ExFAT (DiskContentPolicy), so a read-write connection to HFS+ is requested
+# too and must be refused for Mac OS Extended before a device exists. A read-write case for
+# APFS and ExFAT through the ordinary app is not part of this mode yet.
 NATIVE_4KN_ACCESS = ("read-only", "refused-read-write")
+NATIVE_4KN_REFUSED = {"hfsplus": "readOnlyHFSPlusRequired"}
 # The configuration of the earlier 4096 B case with a 512-byte GPT, so that only the GPT differs.
 NATIVE_4KN_DIGEST = "None"
 
@@ -1081,7 +1407,8 @@ def native_4kn_plan(file_system=None):
     if file_system is not None and file_system not in NATIVE_4KN_FILESYSTEMS:
         raise ValueError("Unknown native 4Kn filesystem")
     formats = NATIVE_4KN_FILESYSTEMS if file_system is None else (file_system,)
-    return tuple((name, access) for name in formats for access in NATIVE_4KN_ACCESS)
+    return tuple((name, access) for name in formats for access in NATIVE_4KN_ACCESS
+                 if access == "read-only" or name in NATIVE_4KN_REFUSED)
 
 
 def native_4kn_probe_mode(implementation, access):
@@ -1156,13 +1483,14 @@ def run_geometry_probe(arguments, timeout=180):
     return expected
 
 
-def run_native_4kn_case(vm, probe, binary_dir, file_system, access, digest=NATIVE_4KN_DIGEST):
+def run_native_4kn_case(vm, probe, binary_dir, file_system, access, digest=NATIVE_4KN_DIGEST, *, companion_exfat=False):
     """Serve an OS-created GPT with 4096-byte sectors from a 4096 B LUN, as
     scripts/test-fskit-geometry.py does from RAM: a read-only connection mounts and verifies the
-    contents through FSKit, and a read-write request is refused before a device is created.
+    contents through FSKit, and for HFS+ a read-write request is refused before a device is created.
     Neither may write: the target's bytes stay identical to the prepared fixture."""
     if (file_system not in NATIVE_4KN_FILESYSTEMS or access not in NATIVE_4KN_ACCESS
-            or vm.implementation not in ("lio", "tgt")):
+            or vm.implementation not in ("lio", "tgt")
+            or (access == "refused-read-write" and file_system not in NATIVE_4KN_REFUSED)):
         raise ValueError("Unknown native 4Kn case")
     if ("ISCSI_TEST_ATTACH_METHOD" in os.environ
             or os.environ.get("ISCSI_TEST_IMAGE_PRESENTATION", "raw") != "raw"):
@@ -1170,6 +1498,8 @@ def run_native_4kn_case(vm, probe, binary_dir, file_system, access, digest=NATIV
     expected_digests = expected_normal_digests(vm.implementation, digest)
     kind = vm.implementation
     read_only = access == "read-only"
+    if companion_exfat and file_system != "hfsplus":
+        raise ValueError("The two-partition case requires HFS+ and ExFAT")
     nonce = str(uuid.uuid4())
     parent = ROOT / "build/FSKitFixtures"
     parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1182,9 +1512,10 @@ def run_native_4kn_case(vm, probe, binary_dir, file_system, access, digest=NATIV
                   byteCount=geometry_fixture.BYTE_COUNT,
                   expected=("mounted read-only; marker, raw prefix and space verified through FSKit"
                             if read_only else
-                            "read-write connection refused (readOnlyGeometryRequired); no device or record"))
+                            f"read-write connection refused ({NATIVE_4KN_REFUSED[file_system]}); "
+                            "no device or record"))
     try:
-        fixture.write_fixture_manifest(root, file_system)
+        fixture.write_fixture_manifest(root, file_system, companion_exfat=companion_exfat)
         print(f"CASE: native 4Kn GPT, filesystem={file_system}, access={access}, digest={digest}, "
               f"block=4096, CHAP=False", flush=True)
         # Only the OS formatting step uses the probe's explicit 4096 B attachment helper. The
@@ -1197,7 +1528,7 @@ def run_native_4kn_case(vm, probe, binary_dir, file_system, access, digest=NATIV
         assert source[4096:4104] == b"EFI PART" and source[512:520] != b"EFI PART"
         original = hashlib.sha256(source).hexdigest()
         del source
-        report.update(sourceSHA256=original, gpt=geometry_fixture.validate(image))
+        report.update(sourceSHA256=original, gpt=geometry_fixture.validate(image, include_partitions=companion_exfat))
         vm.copy(image, vm.name + ":" + vm.staging + "/" + nonce + ".img")
         configured = True
         setup = vm.configure("setup-geometry", nonce, digest, "no", "4096", original,
@@ -1216,12 +1547,24 @@ def run_native_4kn_case(vm, probe, binary_dir, file_system, access, digest=NATIV
             try:
                 if read_only:
                     report["deviceGeometry"] = run_geometry_probe(arguments)
+                    if companion_exfat:
+                        mounted = json.loads((root / "MountedPartitions.json").read_bytes())
+                        # Compare both mounted partition UUIDs and offsets to the independently decoded raw GPT.
+                        hfs = "48465300-0000-11aa-aa11-00306543ecac"
+                        basic_data = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
+                        data_partitions = [p for p in report["gpt"]["partitions"] if p["type"] in (hfs, basic_data)]
+                        assert [p["type"] for p in data_partitions] == [hfs, basic_data]
+                        assert [(p["guid"].lower(), p["offset"]) for p in mounted] == [
+                            (p["guid"], p["offset"]) for p in data_partitions]
+                        report["mountedPartitions"] = mounted
                 else:
                     result = run(arguments, capture_output=True, text=True, timeout=180)
                     print(result.stdout, end="", flush=True)
                     refusals = [line for line in result.stdout.splitlines() if line.startswith(
                         "PASS: larger-sector write connection refused before device creation")]
                     assert len(refusals) == 1, "Read-write native 4Kn connection was not refused"
+                    assert f"({NATIVE_4KN_REFUSED[file_system]})" in refusals[0], \
+                        "Read-write native 4Kn connection was refused for another reason"
                     report["refusal"] = refusals[0]
             except Exception:
                 run([probe, "--recover-fixture", root, nonce], timeout=90)
@@ -1277,10 +1620,31 @@ def parse_arguments(argv=None):
                        help="Format only a new 3 TiB LIO LUN and reopen an independent pre-close snapshot")
     modes.add_argument("--native-4kn", action="store_true",
                        help="Serve OS-created GPTs with 4096-byte sectors from a 4096 B LUN: read-only "
-                            "APFS, ExFAT and HFS+, each with a refused read-write request")
+                            "APFS, ExFAT and HFS+, and a read-write request refused for HFS+")
+    modes.add_argument("--native-4kn-write", action="store_true",
+                       help="Test a writable 4096 B GPT and replay the target state at F_FULLFSYNC return. "
+                            "To exercise the diagnostic attachment, set ISCSI_TEST_ATTACH_METHOD=legacy-4k.")
     parser.add_argument("--filesystem", choices=fixture.FIXTURE_IMAGES,
                         help="Disposable image filesystem (default: apfs; with --native-4kn: all three)")
+    parser.add_argument("--two-partitions", action="store_true",
+                        help="With --native-4kn, check HFS+ and ExFAT on separate partitions of one LUN")
+    parser.add_argument("--file-operation", choices=FILE_OPERATION_INITIAL_BYTES,
+                        help="With --native-4kn-write, cold-replay the named change after a single F_FULLFSYNC")
+    parser.add_argument("--hold-flush-replies", action="store_true",
+                        help="Hold each real successful target cache flush reply for 200 ms during the file test")
+    parser.add_argument("--hold-journal-write", action="store_true",
+                        help="Capture the HFS+ guest backstore before the next journal-header WRITE is admitted")
     args = parser.parse_args(argv)
+    if args.two_partitions:
+        if not args.native_4kn or args.filesystem not in (None, "hfsplus"):
+            parser.error("--two-partitions requires --native-4kn and uses HFS+ with an ExFAT companion")
+        args.filesystem = "hfsplus"
+    if args.file_operation and not args.native_4kn_write:
+        parser.error("--file-operation requires --native-4kn-write")
+    if args.hold_flush_replies and not args.file_operation:
+        parser.error("--hold-flush-replies requires --file-operation")
+    if args.hold_journal_write and (args.filesystem != "hfsplus" or args.file_operation != "grow" or args.hold_flush_replies):
+        parser.error("--hold-journal-write requires --filesystem hfsplus --file-operation grow without --hold-flush-replies")
     if args.large_lun and (args.target != "lio" or args.filesystem):
         parser.error("--large-lun requires LIO and selects an unformatted fixture")
     if args.large_filesystem and (args.target != "lio" or args.filesystem):
@@ -1295,6 +1659,9 @@ def parse_arguments(argv=None):
                             or os.environ.get("ISCSI_TEST_IMAGE_PRESENTATION", "raw") != "raw"):
         parser.error("--native-4kn uses the product's raw attachment policy; unset "
                      "ISCSI_TEST_ATTACH_METHOD and ISCSI_TEST_IMAGE_PRESENTATION")
+    if args.native_4kn_write and (os.environ.get("ISCSI_TEST_ATTACH_METHOD") not in (None, "legacy-4k")
+                                  or os.environ.get("ISCSI_TEST_IMAGE_PRESENTATION", "raw") != "raw"):
+        parser.error("--native-4kn-write requires raw media and either product or legacy-4k attachment")
     return args
 
 
@@ -1315,9 +1682,16 @@ def main():
         fixture.verify_module(modules[0]["modulePath"])
         try:
             vm.start()
+            if args.native_4kn_write:
+                for file_system in ((args.filesystem,) if args.filesystem else NATIVE_4KN_FILESYSTEMS):
+                    run_case(vm, probe, binary_dir, NATIVE_4KN_DIGEST, True, True, geometry_fixture.BLOCK_SIZE,
+                             file_system=file_system, native_4kn_write=True, file_operation=args.file_operation,
+                             hold_flush_replies=args.hold_flush_replies, hold_journal_write=args.hold_journal_write)
+                succeeded = True
+                return
             if args.native_4kn:
                 for file_system, access in native_4kn_plan(args.filesystem):
-                    run_native_4kn_case(vm, probe, binary_dir, file_system, access)
+                    run_native_4kn_case(vm, probe, binary_dir, file_system, access, companion_exfat=args.two_partitions)
                 succeeded = True
                 return
             if args.large_filesystem:

@@ -503,7 +503,8 @@ private actor CommandTarget: ByteTransport {
     let session = try ISCSISession(
         transport: target, configuration: configuration(normal: true),
         commandTimeout: .milliseconds(100))
-    try await session.login()
+    // Allow normal login scheduling before measuring the short SCSI command deadline.
+    try await session.login(timeout: .seconds(30))
     let clock = ContinuousClock()
     let started = clock.now
     await #expect(throws: ProtocolError.timedOut) {

@@ -23,13 +23,32 @@ private actor RecoveryCredentials: CredentialStore {
     func remove(context: CredentialContext) throws { throw POSIXError(.EACCES) }
 }
 
-private enum RecoveryFailure: CaseIterable, Sendable {
-    case completion, geometry, io, ownership
+private enum RecoveryFailure: Equatable, Sendable {
+    case earlierWrite(NativeWriteOrigin)
+    case activeWrite(NativeWriteOrigin)
+    case completion, outstandingWrite, unavailableMachineClaim, mountedImage, reservedImage,
+        unreadableWriteStatus,
+        geometry, damagedPartitionMap, hfsPlusOn4Kn, unsupportedContentOn4Kn,
+        targetWriteProtected, invalidEntries, ambiguousGeometry, io, localReadOnly, ownership
     var error: any Error {
         switch self {
         case .completion: AttachmentError.writeCompletionUnavailable
+        case .earlierWrite(let origin): NativeWriteAdmissionError.previousPublication(origin)
+        case .activeWrite(let origin): NativeWriteAdmissionError.activePublication(origin)
+        case .unavailableMachineClaim: NativeWriteAdmissionError.machineClaimUnavailable
+        case .mountedImage: NativeWriteAdmissionError.imageWriterMounted
+        case .reservedImage: NativeWriteAdmissionError.imageWriterReserved
+        case .unreadableWriteStatus: NativeWriteAdmissionError.statusUnavailable
+        case .outstandingWrite: NativeWriteAdmissionError.outstandingPublication
         case .geometry: AttachmentError.readOnlyGeometryRequired
+        case .damagedPartitionMap: AttachmentError.damagedPartitionMap
+        case .hfsPlusOn4Kn: AttachmentError.readOnlyHFSPlusRequired
+        case .unsupportedContentOn4Kn: AttachmentError.readOnlyContentRequired
+        case .targetWriteProtected: AttachmentError.targetWriteProtected
+        case .invalidEntries: DiskImageGeometry.PartitionEntryChecksumError.backup
+        case .ambiguousGeometry: DiskImageGeometry.ambiguousSectorUnits
         case .io: POSIXError(.EIO)
+        case .localReadOnly: POSIXError(.EROFS)
         case .ownership: AttachmentError.ownershipUnverified
         }
     }
@@ -40,6 +59,8 @@ private actor RecoveryBackend: AttachmentBackend {
     let failReadOnly: Bool
     private(set) var attempts: [ConnectionDescriptor] = []
     private var observations: [UUID: AttachmentInspection] = [:]
+    private var retainedWriter: UUID?
+    func retainWriter(_ id: UUID) { retainedWriter = id }
     init(_ failure: RecoveryFailure, failReadOnly: Bool) {
         self.failure = failure
         self.failReadOnly = failReadOnly
@@ -80,7 +101,12 @@ private actor RecoveryBackend: AttachmentBackend {
     func unmountBridge(_ descriptor: ConnectionDescriptor, at bridgeURL: URL) throws {
         observations.removeValue(forKey: try #require(descriptor.mountID))
     }
-    func discardEmptyBridge(_ descriptor: ConnectionDescriptor, at bridgeURL: URL) {}
+    func discardEmptyBridge(_ descriptor: ConnectionDescriptor, at bridgeURL: URL) throws {
+        if let retainedWriter, descriptor.mountID == retainedWriter {
+            throw MountResourceCleanupError(
+                underlying: NativeWriteAdmissionError.imageWriterReserved)
+        }
+    }
 }
 
 @MainActor private final class RecoveryExtensionCheck {
@@ -158,7 +184,12 @@ private actor RecoveryBackend: AttachmentBackend {
     return try #require(model.issue?.readOnlyConnectionRequest)
 }
 
-@Test(arguments: [RecoveryFailure.completion, .geometry]) @MainActor
+@Test(arguments: [
+    RecoveryFailure.completion, .geometry, .damagedPartitionMap, .hfsPlusOn4Kn,
+    .unsupportedContentOn4Kn, .outstandingWrite, .unavailableMachineClaim, .mountedImage,
+    .reservedImage, .unreadableWriteStatus, .targetWriteProtected,
+])
+@MainActor
 private func explicitReadOnlyRecoveryConnectsOnlyTheRequestedDisk(_ failure: RecoveryFailure)
     async throws
 {
@@ -168,6 +199,24 @@ private func explicitReadOnlyRecoveryConnectsOnlyTheRequestedDisk(_ failure: Rec
     #expect(await backend.attempts.count == 1)
     #expect(model.attached.isEmpty)
     #expect(request.server == server && request.disk == disk && request.identity == before.identity)
+    if failure == .targetWriteProtected {
+        #expect(
+            model.issue?.message
+                == String(
+                    localized:
+                        "The server reports that this disk is write-protected. Connect read-only to view and copy files."
+                ))
+    }
+    // A true-4Kn disk names why it stays read-only, under the same title.
+    if failure == .hfsPlusOn4Kn || failure == .unsupportedContentOn4Kn {
+        #expect(model.issue?.title == String(localized: "Read-Only Connection Required"))
+        #expect(
+            model.issue?.message
+                == (failure == .hfsPlusOn4Kn
+                    ? "This disk uses 4K sectors and contains a Mac OS Extended volume. Kurazuna can write to 4K-sector disks only when every volume is APFS or ExFAT. You can connect read-only to view and copy files."
+                    : "Kurazuna can write to 4K-sector disks only when they use a GUID partition map and every volume is APFS or ExFAT. You can connect read-only to view and copy files.")
+        )
+    }
     model.confirmReadOnlyConnection(request)
     model.confirmReadOnlyConnection(request)
     try await recoveryWait { !model.busy }
@@ -181,6 +230,28 @@ private func explicitReadOnlyRecoveryConnectsOnlyTheRequestedDisk(_ failure: Rec
         settings.load().identity == before.identity && settings.load().servers == before.servers)
     model.confirmReadOnlyConnection(request)
     #expect(await backend.attempts.count == 2)
+}
+
+/// Without a read-only request to offer, the true-4Kn reasons point to the Connect menu, as the
+/// geometry refusal does.
+@Test(arguments: [
+    (
+        AttachmentError.readOnlyHFSPlusRequired,
+        "This disk uses 4K sectors and contains a Mac OS Extended volume. Kurazuna can write to 4K-sector disks only when every volume is APFS or ExFAT. To view and copy files, choose Connect Read-Only from the Connect menu."
+    ),
+    (
+        AttachmentError.readOnlyContentRequired,
+        "Kurazuna can write to 4K-sector disks only when they use a GUID partition map and every volume is APFS or ExFAT. To view and copy files, choose Connect Read-Only from the Connect menu."
+    ),
+])
+@MainActor
+private func trueFourKnReasonsWithoutARequestNameTheConnectMenu(
+    _ error: AttachmentError, _ message: String
+) {
+    let issue = AppIssue(error)
+    #expect(issue.readOnlyConnectionRequest == nil)
+    #expect(issue.title == String(localized: "Read-Only Connection Required"))
+    #expect(issue.message == message)
 }
 
 @Test @MainActor private func cancellingReadOnlyRecoveryDoesNotChangeSettingsOrConnect()
@@ -267,7 +338,9 @@ private func changedReadOnlyRecoveryContextCannotStartAConnection(_ change: Chan
     #expect(model.issue?.readOnlyConnectionRequest == nil)
 }
 
-@Test(arguments: [RecoveryFailure.io, .ownership]) @MainActor
+@Test(arguments: [
+    RecoveryFailure.io, .localReadOnly, .ownership, .invalidEntries, .ambiguousGeometry,
+]) @MainActor
 private func otherConnectionErrorsNeverOfferReadOnlyRecovery(_ failure: RecoveryFailure)
     async throws
 {
@@ -275,11 +348,17 @@ private func otherConnectionErrorsNeverOfferReadOnlyRecovery(_ failure: Recovery
     model.connect(disk, server: server)
     try await recoveryWait { !model.busy }
     #expect(model.issue != nil && model.issue?.readOnlyConnectionRequest == nil)
+    if failure == .invalidEntries || failure == .ambiguousGeometry {
+        #expect(model.issue?.title == String(localized: "The Partition Map Couldn’t Be Verified"))
+    }
     #expect(await backend.attempts.count == 1)
 }
 
-@Test @MainActor private func failedReadOnlyRecoveryDoesNotOfferAnotherRetry() async throws {
-    let (model, backend, _, _, server, disk) = try await recoveryFixture(failReadOnly: true)
+@Test(arguments: [RecoveryFailure.completion, .targetWriteProtected]) @MainActor
+private func failedReadOnlyRecoveryDoesNotOfferAnotherRetry(_ failure: RecoveryFailure) async throws
+{
+    let (model, backend, _, _, server, disk) = try await recoveryFixture(
+        failure, failReadOnly: true)
     let request = try await failedWritableAttempt(model, server: server, disk: disk)
     model.confirmReadOnlyConnection(request)
     try await recoveryWait { !model.busy }
@@ -351,4 +430,112 @@ private func otherConnectionErrorsNeverOfferReadOnlyRecovery(_ failure: Recovery
     try await recoveryWait { !model.busy }
     #expect(await backend.attempts.map(\.readOnly) == [true])
     #expect(model.issue == nil && model.attached.first?.descriptor.readOnly == true)
+}
+
+@Test(arguments: [false, true]) @MainActor
+private func recoveryMessageIdentifiesTheWritableConnection(
+    active: Bool
+) async throws {
+    let origin = try NativeWriteOrigin(
+        portal: Portal("[::1]:5511"), targetName: "iqn.2026-10.example:earlier",
+        lun: LogicalUnit(addressKey: "c101000000000001"))
+    let failure: RecoveryFailure = active ? .activeWrite(origin) : .earlierWrite(origin)
+    let (model, backend, _, _, server, disk) = try await recoveryFixture(failure)
+    let request = try await failedWritableAttempt(model, server: server, disk: disk)
+    let issue = try #require(model.issue)
+    #expect(issue.title == String(localized: "Read-Only Connection Required"))
+    #expect(issue.message.contains(origin.portal.description))
+    #expect(issue.message.contains(origin.targetName))
+    #expect(issue.message.contains(origin.lun.displayIdentifier))
+    let reason: NativeWriteAdmissionError =
+        active ? .activePublication(origin) : .previousPublication(origin)
+    #expect(issue.message.contains(reason.guidance))
+    #expect(disk.targetName != origin.targetName && disk.lun != origin.lun)
+    model.confirmReadOnlyConnection(request)
+    try await recoveryWait { !model.busy }
+    let attempts = await backend.attempts
+    #expect(attempts.map(\.readOnly) == [false, true])
+    #expect(attempts.allSatisfy { $0.targetName == disk.targetName && $0.lun == disk.lun })
+    #expect(model.attached.count == 1)
+}
+
+@Test @MainActor private func recoverReadOnlyWithAnAbsentWriterOnTheSameLUN() async throws {
+    let (_, backend, settings, _, server, disk) = try await recoveryFixture()
+    let identity = settings.load().identity
+    let original = try server.connectionDescriptor(
+        initiator: identity, address: TargetAddress(portal: server.portal),
+        targetName: disk.targetName, lun: disk.lun, readOnly: false,
+        authentication: nil, bindSettings: true)
+    let id = UUID()
+    let writer = try AttachmentJournalEntry(
+        id: id, descriptor: original.assigningMountID(id),
+        bridgeURL: await backend.bridgeURL(for: id), phase: .unmountingBridge)
+    await backend.retainWriter(id)
+    let journal = MemoryAttachmentJournal(entries: [writer])
+    let coordinator = try AttachmentCoordinator(backend: backend, journal: journal)
+    let credentials = RecoveryCredentials()
+    let model = AppModel(
+        coordinator: coordinator,
+        configuration: try ServerConfiguration(storage: settings, credentials: credentials),
+        credentials: credentials, extensionCheck: { .ready })
+    await model.load()
+    model.issue = nil
+    model.choices[model.choiceKey(server, disk.targetName)] = [disk]
+    #expect(model.connectionStatusNeedsAttention && !model.canConnect)
+    model.connect(disk, server: server)
+    try await recoveryWait { !model.busy }
+    #expect(await backend.attempts.isEmpty)
+    model.connect(disk, server: server, readOnly: true)
+    try await recoveryWait { !model.busy }
+    let read = try #require(await backend.attempts.first)
+    #expect(read.readOnly && read.isid != writer.descriptor.isid && read.mountID != id)
+    guard let reader = model.existingConnection(for: disk) else {
+        Issue.record("The recovered disk must appear in the normal disk row")
+        return
+    }
+    #expect(reader.id == read.mountID && reader.descriptor.readOnly && !reader.verificationFailed)
+    #expect(model.connectionStatusNeedsAttention && !model.canConnect)
+    #expect(model.quitWarning.title == String(localized: "Quit Without Ejecting?"))
+    #expect(
+        model.quitWarning.message
+            == String(
+                localized:
+                    "Read-only disks stay connected when you quit. To disconnect them first, click Cancel and eject them. Write access remains blocked."
+            ))
+    let snapshot = model.attached
+    let readerIndex = try #require(snapshot.firstIndex { $0.id == reader.id })
+    let unknown = String(localized: "Connection Status Is Unavailable")
+    model.attached[readerIndex].connectionState = .interrupted
+    #expect(model.quitWarning.title == unknown)
+    model.attached = snapshot
+    model.untrackedBridgeURLs = [URL(fileURLWithPath: "/untracked")]
+    #expect(model.quitWarning.title == unknown)
+    model.untrackedBridgeURLs = []
+    let savedReader = try #require(journal.load().first { $0.id == reader.id })
+    #expect(savedReader.retainedWriterID == writer.id)
+    // A different writer, or a legacy duplicate with no recovery binding, still needs inspection.
+    for unrelatedID in [nil, UUID()] {
+        let unrelated = try AttachmentJournalEntry(
+            id: reader.id, descriptor: read, bridgeURL: reader.bridgeURL, phase: .connected,
+            retainedWriterID: unrelatedID)
+        let oldJournal = MemoryAttachmentJournal(entries: [writer, unrelated])
+        let ambiguous = try AttachmentCoordinator(backend: backend, journal: oldJournal)
+        await #expect(throws: MountResourceCleanupError.self) { try await ambiguous.restore() }
+        #expect(await ambiguous.recoveryState == .needsInspection)
+        #expect(await ambiguous.disks.allSatisfy(\.verificationFailed))
+    }
+    let reopened = try AttachmentCoordinator(backend: backend, journal: journal)
+    await #expect(throws: MountResourceCleanupError.self) { try await reopened.restore() }
+    let restored = await reopened.disks
+    #expect(restored.count == 2 && restored.first { $0.id == id }?.resourceCleanupError != nil)
+    #expect(restored.first { $0.id == reader.id }?.verificationFailed == false)
+    await #expect(throws: AttachmentError.recoveryRequired) { try await reopened.connect(original) }
+    let retry = try server.connectionDescriptor(
+        initiator: identity, address: TargetAddress(portal: server.portal),
+        targetName: disk.targetName,
+        lun: disk.lun, readOnly: true, authentication: nil, bindSettings: true)
+    await #expect(throws: AttachmentError.alreadyConnected) { try await reopened.connect(retry) }
+    try await reopened.eject(reader.id)
+    #expect(journal.load() == [writer])
+    #expect(await backend.attempts.count == 1)
 }

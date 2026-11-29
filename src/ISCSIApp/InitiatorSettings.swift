@@ -28,6 +28,7 @@ struct InitiatorSettings: View {
                 Text("Use this name when granting this Mac access to a disk on your server.")
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if let driver = model.nativeDriver { NativeDriverSettings(driver: driver) }
             #if KURAZUNA_UPDATES
                 Section("Software Update") {
                     Toggle(

@@ -127,6 +127,12 @@ private actor AdmissionTransport: ByteTransport {
         sender?.resume()
     }
 
+    func failSender() throws {
+        let pending = try #require(sender)
+        sender = nil
+        pending.resume(throwing: ProtocolError.connectionClosed)
+    }
+
     func echoHeartbeat() throws {
         let ping = try #require(heartbeat)
         try enqueue(PDU(header: replyHeader(opcode: 0x20, tag: ping.taskTag), data: ping.data))
@@ -269,6 +275,44 @@ private func dataOutRefreshesStatusBetweenFramesAndPreservesItsPayloadAndReserve
     #expect(frames.reduce(Data()) { $0 + $1.data } == data)
     await session.close()
     try await admissionPhase { time.pendingCount == 0 }
+}
+
+@Test(arguments: [false, true], [false, true])
+private func aNativeMutationWaitingForTransportAdmissionHasNoUncertainOutcome(
+    flush: Bool, receiveAlsoFails: Bool
+)
+    async throws
+{
+    let time = ManualSessionTime()
+    let transport = try AdmissionTransport()
+    let session = try ISCSISession(
+        transport: transport, configuration: configuration(normal: true), clock: time.source)
+    try await startIdleProbe(session, transport: transport, time: time)
+    let work = Task {
+        try await RecoveringSession.$requiresConfirmedMutation.withValue(true) {
+            let command =
+                flush
+                ? SCSICommand.synchronizeCache16()
+                : try .write16(lba: 2, blocks: 1, blockSize: 4096)
+            return try await session.execute(
+                command, lun: LogicalUnit(0),
+                output: flush ? Data() : Data(repeating: 0xA1, count: 4096))
+        }
+    }
+    try await admissionPhase { await session.queuedSendCount == 1 }
+    #expect(await !session.hasUnconfirmedMutation)
+    if receiveAlsoFails {
+        await transport.close()
+    } else {
+        // Only the heartbeat send fails. The receiver cannot retire the session first.
+        try await transport.failSender()
+    }
+    if case .success = await work.result {
+        Issue.record("A command that never reached the target reported GOOD")
+    }
+    #expect(await transport.writes.allSatisfy { $0.opcode != 1 && $0.opcode != 5 })
+    #expect(await !session.hasUnconfirmedMutation)
+    await session.close()
 }
 
 @Test(arguments: [UInt32(1), UInt32.max])

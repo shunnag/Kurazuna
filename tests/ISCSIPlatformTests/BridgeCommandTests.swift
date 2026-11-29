@@ -3,7 +3,7 @@ import ISCSICore
 import Security
 import Testing
 
-@testable import ISCSIPlatform
+@_spi(Validation) @testable import ISCSIPlatform
 
 private final class BridgeCommandCancellation: @unchecked Sendable {
     private let lock = NSLock()
@@ -60,6 +60,54 @@ private actor BridgeMetadata: MountResourceStore {
     }
 }
 
+@Test(arguments: [false, true], [false, true])
+private func aRetainedNativeClaimBlocksOnlyWritableBridgeLaunches(
+    _ readOnly: Bool, _ lookupFails: Bool
+) async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        .resolvingSymlinksInPath()
+    try FileManager.default.createDirectory(
+        at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let origin = try NativeWriteOrigin(
+        portal: Portal("localhost:3260"), targetName: "iqn.2026-10.test:original",
+        lun: LogicalUnit(1))
+    _ = try NativeWriteClaim(
+        directory: directory, publicationID: UUID(), logicalUnitNames: Data([1]), origin: origin)
+    let id = UUID()
+    let descriptor = try ConnectionDescriptor(
+        profileID: UUID(), portal: Portal("localhost:3261"),
+        initiatorName: "iqn.2026-10.test:bridge",
+        targetName: "iqn.2026-10.test:alias", lun: LogicalUnit(2), readOnly: readOnly,
+        isid: [0x80, 1, 2, 3, 4, 5], mountID: id)
+    let root = directory.appending(path: "Mounts")
+    let store = BridgeMetadata()
+    let backend = SystemAttachmentBackend(
+        root: root, resources: store,
+        pendingNativeWrite: {
+            if lookupFails { throw POSIXError(.EACCES) }
+            return try NativeWriteClaim.pending(in: directory)
+        },
+        mountCommand: { _, _, _ in throw POSIXError(.ENODEV) })
+    let bridge = try await backend.bridgeURL(for: id)
+    if readOnly {
+        // The existing claim allows the explicit read-only descriptor to reach the mount command.
+        await #expect(throws: POSIXError(.ENODEV)) {
+            try await backend.mountBridge(descriptor, at: bridge)
+        }
+        #expect(await store.values.values.first == descriptor)
+    } else {
+        let issue: NativeWriteAdmissionError =
+            lookupFails ? .statusUnavailable : .previousPublication(origin)
+        await #expect(throws: issue) {
+            try await backend.mountBridge(descriptor, at: bridge)
+        }
+        #expect(await store.values.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: bridge.path))
+    }
+    #expect(try NativeWriteClaim.pending(in: directory) == .previousPublication(origin))
+}
+
 @Test(arguments: [false, true])
 private func cancellingABridgeMountWaitsForItsBoundedCommand(_ readOnly: Bool) async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -71,7 +119,8 @@ private func cancellingABridgeMountWaitsForItsBoundedCommand(_ readOnly: Bool) a
         initiatorName: "iqn.2026-10.test:bridge", targetName: "iqn.2026-10.test:disk",
         lun: LogicalUnit(0), readOnly: readOnly, isid: [0x80, 1, 2, 3, 4, 5], mountID: id)
     let command = HeldBridgeCommand()
-    let backend = SystemAttachmentBackend(root: root, mountCommand: command.run)
+    let backend = SystemAttachmentBackend(
+        root: root, pendingNativeWrite: { nil }, mountCommand: command.run)
     let bridge = try await backend.bridgeURL(for: id)
     let task = Task { try await backend.mountBridge(descriptor, at: bridge) }
     while !(await command.isPaused) { await Task.yield() }
@@ -98,7 +147,8 @@ private func cancellingABridgeMountWaitsForItsBoundedCommand(_ readOnly: Bool) a
         lun: LogicalUnit(0), readOnly: false, isid: [0x80, 1, 2, 3, 4, 5], mountID: UUID())
     let store = BridgeMetadata()
     let command = HeldBridgeCommand()
-    let backend = SystemAttachmentBackend(root: root, resources: store, mountCommand: command.run)
+    let backend = SystemAttachmentBackend(
+        root: root, resources: store, pendingNativeWrite: { nil }, mountCommand: command.run)
     let bridge = try await backend.bridgeURL(for: #require(descriptor.mountID))
     let task = Task { try await backend.mountBridge(descriptor, at: bridge) }
     while !(await command.isPaused) { await Task.yield() }
@@ -192,10 +242,15 @@ private func onlyInitialExtensionLoadingErrorsQualifyForAMountRetry() {
 private actor FailingExtensionLaunch {
     private(set) var arguments: [[String]] = []
     private let change: String
-    init(_ change: String) { self.change = change }
+    private let onFirst: @Sendable () throws -> Void
+    init(_ change: String, onFirst: @escaping @Sendable () throws -> Void = {}) {
+        self.change = change
+        self.onFirst = onFirst
+    }
     func run(_ program: String, _ args: [String], _ timeout: TimeInterval) async throws -> Data {
         arguments.append(args)
         if arguments.count == 1 {
+            try onFirst()
             let path = URL(fileURLWithPath: try #require(args.last), isDirectory: true)
             if change == "file" { try Data().write(to: path.appendingPathComponent(".hidden")) }
             if change == "directory" {
@@ -210,7 +265,7 @@ private actor FailingExtensionLaunch {
     }
 }
 
-@Test(arguments: ["none", "file", "directory", "nested mount"])
+@Test(arguments: ["none", "file", "directory", "nested mount", "native claim"])
 private func extensionLoadRetriesAtMostOnceAndRequiresTheOriginalUnusedBridge(_ change: String)
     async throws
 {
@@ -226,11 +281,20 @@ private func extensionLoadRetriesAtMostOnceAndRequiresTheOriginalUnusedBridge(_ 
     let reply = try PropertyListSerialization.data(
         fromPropertyList: ["images": []], format: .binary, options: 0)
     let images = DiskImages(run: { _, _, _ in reply }, fileSize: { _ in 0 })
-    let recorder = FailingExtensionLaunch(change)
+    try FileManager.default.createDirectory(
+        at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    let recorder = FailingExtensionLaunch(change) {
+        if change == "native claim" {
+            _ = try NativeWriteClaim(
+                directory: root, publicationID: UUID(), logicalUnitNames: Data([1]))
+        }
+    }
     let bridge = root.appendingPathComponent(id.uuidString, isDirectory: true)
     let store = BridgeMetadata()
     let backend = SystemAttachmentBackend(
-        root: root, resources: store, diskImages: images, mountCommand: recorder.run,
+        root: root, resources: store, diskImages: images,
+        pendingNativeWrite: { try NativeWriteClaim.pending(in: root) },
+        mountCommand: recorder.run,
         mounts: {
             guard change == "nested mount" else { return [] }
             return [
@@ -241,6 +305,10 @@ private func extensionLoadRetriesAtMostOnceAndRequiresTheOriginalUnusedBridge(_ 
         })
     if change == "none" {
         await #expect(throws: launchFailure) {
+            try await backend.mountBridge(descriptor, at: bridge)
+        }
+    } else if change == "native claim" {
+        await #expect(throws: NativeWriteAdmissionError.outstandingPublication) {
             try await backend.mountBridge(descriptor, at: bridge)
         }
     } else {

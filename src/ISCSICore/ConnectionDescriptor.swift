@@ -202,19 +202,44 @@ public struct ConnectionDescriptor: Sendable, Equatable, Codable {
             settingsBinding: settingsBinding)
     }
 
-    public func assigningMountID(_ id: UUID) throws -> ConnectionDescriptor {
-        try ConnectionDescriptor(
+    public func assigningMountID(_ id: UUID, nativeSession: Bool = false) throws
+        -> ConnectionDescriptor
+    {
+        try assigningMountID(id, independentSession: nativeSession)
+    }
+
+    public func assigningMountID(_ id: UUID, independentSession: Bool) throws
+        -> ConnectionDescriptor
+    {
+        var sessionID = isid
+        if independentSession && mountID == nil {
+            // Native attachments and read-only recovery need their own initiator port.
+            // Reconnects and journal recovery keep the session ID recorded at admission.
+            let hash = withUnsafeBytes(of: id.uuid) { SHA256.hash(data: Data($0)) }
+            sessionID = [0x80] + hash.prefix(5)
+            // Separate readers and writers in the random-format ISID's 16-bit qualifier.
+            sessionID[5] = (sessionID[5] & 0xfe) | (readOnly ? 0 : 1)
+            if sessionID == isid { sessionID[5] ^= 2 }
+        }
+        return try ConnectionDescriptor(
             profileID: profileID, portal: portal, initiatorName: initiatorName,
             targetName: targetName, lun: lun, readOnly: readOnly, chapUsername: chapUsername,
-            isid: isid, mountID: id, credentialID: credentialID,
+            isid: sessionID, mountID: id, credentialID: credentialID,
             imagePresentation: imagePresentation, targetCHAPUsername: targetCHAPUsername,
             portalGroupTag: portalGroupTag, settingsBinding: settingsBinding)
     }
 
+    public static let imageWriteIDAttributeName = "dev.soba.iscsi.mount-write-id"
     public static let identityAttributeName = "dev.soba.iscsi.resource-id"
     public static let connectionStateAttributeName = "dev.soba.iscsi.connection-state"
     public static let sourceBlockSizeAttributeName = "dev.soba.iscsi.source-block-size"
     public static let connectionRouteAttributeName = "dev.soba.iscsi.connection-route"
+    /// Answered on a writable true-4Kn volume's root only when the extension's own content
+    /// check (`DiskContentPolicy`) admitted the disk and guards its writes. An extension that
+    /// predates the check never answers it, so the app attaches such a disk read-write only
+    /// with this value.
+    public static let sectorWriteGuardAttributeName = "dev.soba.iscsi.4k-write-guard"
+    public static let sectorWriteGuardValue = Data("1".utf8)
     /// Write-only control. Writing `abandonRecoveryControlValue` stops reconnecting: waiting
     /// I/O fails at once and no further login is attempted. It is never readable.
     public static let connectionControlAttributeName = "dev.soba.iscsi.connection-control"

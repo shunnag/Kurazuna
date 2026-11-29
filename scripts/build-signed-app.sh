@@ -45,7 +45,7 @@ python3 scripts/check-storage.py --required-gib 8
 
 # Updating Apple Developer signing assets is an explicit opt-in. Extension activation and
 # notarization remain separate from building the signed app.
-exec "${build_command[@]}" \
+"${build_command[@]}" \
     -project Kurazuna.xcodeproj \
     -scheme Kurazuna \
     -configuration "$configuration" \
@@ -56,3 +56,8 @@ exec "${build_command[@]}" \
     DEVELOPMENT_TEAM="$development_team" \
     OTHER_SWIFT_FLAGS=-disable-sandbox \
     build
+
+app_name=Kurazuna
+if [[ $edition == development ]]; then app_name='Kurazuna Development'; fi
+python3 scripts/sign-development-sparkle.py \
+    "$derived_data/Build/Products/$configuration/$app_name.app" "$development_team"

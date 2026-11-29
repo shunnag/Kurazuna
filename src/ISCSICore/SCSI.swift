@@ -205,6 +205,21 @@ public struct SCSICommand: Sendable, Equatable {
             opcode: 0x8A, direction: .write, lba: lba, blocks: blocks, blockSize: blockSize)
     }
 
+    /// SBC-4 5.3. The output contains all comparison blocks followed by all replacement blocks.
+    public static func compareAndWrite(lba: UInt64, blocks: UInt8, blockSize: UInt32) throws -> Self
+    {
+        let length = try transferLength(lba: lba, blocks: UInt32(blocks), blockSize: blockSize)
+        guard length <= 1_048_576 / 2 else {
+            throw ProtocolError.limitExceeded("compare and write")
+        }
+        var cdb = Array(repeating: UInt8(0), count: 16)
+        cdb[0] = 0x89
+        cdb.put(lba, at: 2)
+        cdb[13] = blocks
+        return Self(
+            cdb: cdb, direction: .write, transferLength: length * 2, requiresExactTransfer: true)
+    }
+
     public static func synchronizeCache10() -> Self {
         var cdb = Array(repeating: UInt8(0), count: 16)
         cdb[0] = 0x35

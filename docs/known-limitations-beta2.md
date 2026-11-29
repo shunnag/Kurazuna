@@ -1,0 +1,161 @@
+# Kurazuna 1.0 beta 2の既知の制限と推奨
+
+## 日本語
+
+Kurazuna 1.0 beta 2を使う前に、次の制限と推奨を確認してください。ここに書いた動作を確かめた環境は、最後の「試験した範囲」にまとめています。
+
+### 新しいディスクにはAPFSを
+
+新しくディスクを用意するときは、APFSでフォーマットしてください。WindowsやLinuxなど、ほかのOSと同じディスクを使う場合はexFATを選んでください。
+
+### Mac OS拡張のディスク
+
+Mac OS拡張でフォーマットしたディスクでは、サーバが書き込みを拒否しても、そのことが保存したアプリに伝わらない場合があります。アプリが保存できたように見えても、ディスクには前の内容が残っていることがあります。Kurazunaは失敗した書き込みを検出すると、そのディスクへの書き込みを止めます。このときは、下の「Kurazunaがディスクへの書き込みを止めたとき」の手順でディスクを取り出してください。
+
+- 512バイトセクタのMac OS拡張のディスクは、beta 1と同じく読み書きできます。
+- 4KセクタのディスクにMac OS拡張ボリュームが含まれる場合は、読み出し専用でのみ接続できます（「接続」メニューから「読み出し専用で接続」を選択します）。
+
+大切なデータを保存するディスクは、ファイルをAPFSの新しいディスクに移すことをお勧めします。4KセクタのMac OS拡張のディスクからは、読み出し専用で接続してファイルをコピーしてください。
+
+### 4Kセクタのディスク
+
+4Kセクタのディスクに書き込めるのは、GUIDパーティションマップを使用していて、すべてのボリュームがAPFSまたはexFATの場合だけです。ディスクにEFIシステムパーティションがあっても書き込めます（EFIシステムパーティションはマウントされません）。それ以外の4Kセクタのディスクは、読み出し専用でのみ接続できます（「接続」メニューから「読み出し専用で接続」を選択します）。
+
+**保存の失敗が伝わる時点。** 4KセクタのAPFSとexFATのディスクでは、サーバが書き込みを拒否しても、ファイルへの書き込みや通常の同期（`fsync`）は成功したように見えます。保存に失敗したことがアプリに伝わるのは、アプリがディスクへの完全な同期（`F_FULLFSYNC`）を求めたときだけです。Kurazunaは失敗した書き込みを検出するとそのディスクへの書き込みを止め、ディスクの行に「接続が中断されました」と表示します。このときは、直前に保存したファイルがディスクに残っていない可能性があります。下の「Kurazunaがディスクへの書き込みを止めたとき」の手順で取り出してから接続し直し、ファイルを確かめてください。
+
+**消去、パーティション作成、初期化。** beta 2では、4Kセクタのディスクの消去、パーティション作成、初期化をKurazunaを通して行うことには対応していません。試験で `diskutil` やディスクユーティリティを使って消去とパーティション作成を行うと、Kurazunaはパーティションマップやフォーマットの変更を止め、ディスクへの書き込みを停止しました。APFSのディスクを消去したりパーティションを作成したりすると、変更が止まる前に既存のボリュームが削除され、サーバのディスクにボリュームは残りませんでした。`diskutil` やディスクユーティリティは完了や成功と表示することがあり、その後もMacにはボリュームが表示されて書き込めるように見えますが、サーバには何も保存されていません。このようになった場合は、ディスクを強制的に取り出してください。消去したディスクに接続し直すと、ディスクユーティリティで初期化するよう案内が表示されますが、4Kセクタのディスクではこの操作に対応していません。
+
+- ディスクの中身を消したい場合は、ボリューム内のファイルを削除してください。
+- 別のフォーマットやパーティション構成が必要な場合は、ストレージの管理者にディスクの用意を依頼してください。
+
+### 保存中にサーバとの接続が途切れたとき
+
+ファイルを保存している途中でサーバとの接続が途切れると、Kurazunaは自動で接続し直します。接続し直した後、途切れる前に送った書き込みが終わったことをサーバに確認してから、保存を続けます。512バイトセクタと4Kセクタのどちらのディスクでも同じです。
+
+試験では、次の場合に自動で接続し直し、保存したファイルは書き込んだ内容と一致しました（tgtとLIOは、LinuxのiSCSIターゲットです）。
+
+- 512バイトセクタのAPFSのディスク：保存中の約5秒の切断、サーバの再起動（tgt）、サーバの約60秒の停止（tgt）、サーバでの書き込みの約50秒の遅れ（LIO）
+- 4KセクタのAPFSのディスク：保存中の約5秒の切断、接続が途切れたときにサーバで書き込みが終わっていなかった場合、同期の応答が届かなかった場合
+- 4KセクタのexFATのディスク：保存中の約5秒の切断と、サーバで書き込みが終わっていなかった場合（後者はtgtとmacOS 27.3 beta 2だけで確かめました）
+
+接続し直したときに、途切れる前の書き込みがサーバでまだ終わっていない場合にKurazunaが待つことを試験で確かめたのは、tgtだけです。LIOでは、サーバが前の書き込みを終えるまで接続し直すことを受け付けなかったため、Kurazunaが待つ場面になりませんでした。
+
+**接続を回復できない場合。** 接続を回復できないまま約2分たつと、Kurazunaはそのディスクへの書き込みを止めます。512バイトセクタのディスクでは、beta 2として配布する版で、サーバが接続を拒み続けた場合（約120秒）と、サーバが応答しなくなった場合（tgtで約121秒、LIOで126〜128秒）に、書き込みを止めることを確かめました。4Kセクタのディスクでは、サーバが応答しなくなった場合を、beta 2と同じ処理の開発中の版で確かめました。サーバが戻っても、書き込みは自動では再開しません。このときは、保存したアプリに成功と報告された内容も、ファイルに残っていないことがあります。
+
+- 4Kセクタのディスクでは、書き込みを止めるまで約2分待った通常の同期（`fsync`）が成功を返し、その後の書き込みと通常の同期もしばらく成功を返しました。失敗が伝わったのは、さらに後の書き込みと完全な同期（`F_FULLFSYNC`）だけでした。ファイルはディスクに残らず、接続が途切れる前に同期が成功していた分も読めませんでした。
+- 512バイトセクタのディスクでは、待っていた通常の同期（`fsync`）が、書き込みを止めたときに失敗を返しました。保存のたびに通常の同期だけを求めた試験では、それまでに成功と報告された分もファイルに残っていませんでした。保存のたびにアプリが完全な同期（`F_FULLFSYNC`）を求めた場合に、成功と報告された分がファイルに残っていたことは、再接続の処理を変更する前の版でだけ確かめています。
+
+下の「Kurazunaがディスクへの書き込みを止めたとき」の手順で取り出してから接続し直し、直前に保存したファイルを確かめてください。
+
+**スリープ。** ファイルの保存中にMacがスリープした場合の動作は確かめていません。保存が終わってからMacをスリープさせてください。
+
+### ファイルをメモリに対応付けて保存するアプリ
+
+ファイルをメモリに対応付けて保存するアプリでは、サーバが書き込みを拒否しても、最初の同期が成功を返すことがあります。512バイトセクタではAPFS、exFAT、Mac OS拡張で、4KセクタではAPFSとexFATで起こりました。Kurazunaがディスクへの書き込みを止めた場合は、直前に保存したファイルがディスクに残っていない可能性があります。下の手順で取り出してから接続し直し、ファイルを確かめてください。
+
+### Kurazunaがディスクへの書き込みを止めたとき
+
+Kurazunaは、サーバへの書き込みが失敗したときや、接続を回復できなかったときに、そのディスクへの書き込みを止めます。試験では、サーバが書き込みを拒否したときや、4Kセクタのディスクの消去やパーティション作成を止めたときは、Kurazunaのウインドウが前面にあれば約6秒以内に、ディスクの行に「接続が中断されました」と、保存中だったファイルについての警告が表示されました。接続を回復できなかったときも、同じ表示になりました。Kurazunaのウインドウが画面に表示されていないときに、書き込みを止めたことが知らされるかは確かめていません。保存中に問題が起きたと思われるときは、Kurazunaのウインドウを開いてディスクの状態を確かめてください。
+
+書き込みを止めた後も、Macにはそのディスクのファイルが表示されます。このとき表示される内容や開いた内容には、サーバに保存されていない変更が含まれていることがあり、開けないファイルもあります。試験では、接続し直すと、ファイルは保存する前の内容に戻っていました。この状態のファイルを頼りにしないでください。
+
+次の手順でディスクを取り出します。
+
+1. アプリで開いている書類があれば、別のディスクに保存します。
+2. Kurazunaのウインドウで、ディスクの行の「強制的に取り出す…」をクリックします。
+3. 確認の画面で「強制的に取り出す」をクリックします。ディスクに保存されていない変更内容は失われます。
+4. サーバの状態を確かめてからディスクに接続し直し、直前に保存したファイルを確かめます。
+
+先に「取り出す」をクリックした場合は、ディスクを取り出せなかったことを知らせる画面が表示され、そこからも「強制的に取り出す…」で取り出せます。取り出しが終わるまで、20秒ほどかかったことがあります。
+
+### 暗号化されたAPFSボリューム
+
+暗号化されたAPFSボリュームは、接続してもロックされたままで、パスワードを求める画面は表示されませんでした。ターミナルで `diskutil apfs unlockVolume` にボリュームの識別子を指定してロックを解除すると、マウントされて読み書きできました。ディスクユーティリティでロックを解除できるかは確かめていません。
+
+### 取り外し可能と報告されるディスク
+
+サーバが取り外し可能と報告するディスクは、セクタの大きさにかかわらず、通信が途切れたときやMacがスリープから復帰したときに自動で再接続せず、停止します。上の手順で強制的に取り出してから接続し直してください。この動作は、実際のサーバでは確かめていません。
+
+### 試験した範囲
+
+このページの動作は、LinuxのiSCSIターゲットであるtgtとLIOだけで確かめました。macOS 27.2.1とmacOS 27.3 beta 2を使い、各条件の試験は1回です。試験には公開前の開発中の版を使い、最後の確認には、beta 2として配布する版そのものを使いました。一部の条件は、開発中の版だけ、どちらかのmacOSだけ、またはどちらかのターゲットだけで確かめています。市販のNAS、Windows Server、そのほかのiSCSIターゲットでは、このページの動作を確かめていません。
+
+## English
+
+Before you use Kurazuna 1.0 beta 2, review these limitations and recommendations. The environments in which this behavior was checked are summarized in “What was tested” at the end.
+
+### Use APFS for new disks
+
+When you prepare a new disk, format it as APFS. If you also use the disk with another operating system, such as Windows or Linux, choose ExFAT.
+
+### Mac OS Extended disks
+
+On disks formatted as Mac OS Extended, the app that saved a file may not learn that the server refused the write. The app can appear to have saved while the disk still holds the earlier contents. When Kurazuna detects a failed write, it stops writing to that disk. Eject the disk as described in “When Kurazuna stops writing to a disk” below.
+
+- Disks with 512-byte sectors formatted as Mac OS Extended remain readable and writable, as in beta 1.
+- A disk with 4K sectors that contains a Mac OS Extended volume can be connected only read-only (choose Connect Read-Only from the Connect menu).
+
+For disks that hold important data, we recommend moving the files to a new APFS disk. To copy files from a Mac OS Extended disk with 4K sectors, connect it read-only.
+
+### Disks with 4K sectors
+
+Kurazuna can write to a disk with 4K sectors only when the disk uses a GUID partition map and every volume is APFS or ExFAT. A disk that also has an EFI system partition can be written to; the EFI system partition isn’t mounted. Other disks with 4K sectors can be connected only read-only (choose Connect Read-Only from the Connect menu).
+
+**When a failed save is reported.** On APFS and ExFAT disks with 4K sectors, writing to a file and an ordinary sync (`fsync`) can appear to succeed even when the server refuses the write. An app learns that the save failed only when it asks for a full sync to the disk (`F_FULLFSYNC`). When Kurazuna detects the failed write, it stops writing to the disk and shows “Connection interrupted” in the disk’s row. The most recently saved files may then be missing from the disk. Eject the disk as described in “When Kurazuna stops writing to a disk” below, connect it again and check the files.
+
+**Erasing, partitioning and initializing.** In beta 2, erasing, partitioning or initializing a disk with 4K sectors through Kurazuna isn’t supported. When a disk was erased or partitioned with `diskutil` or Disk Utility in testing, Kurazuna stopped the change to the partition map or format and stopped writing to the disk. When an APFS disk was erased or partitioned, its existing volumes were deleted before the change was stopped, and no volume remained on the server’s disk. `diskutil` and Disk Utility can still report that the operation finished or succeeded, and your Mac may still show a volume that appears writable, although nothing is stored on the server. If this happens, force eject the disk. When you connect an erased disk again, you’re asked to initialize it in Disk Utility, which isn’t supported for disks with 4K sectors.
+
+- To clear a disk, delete the files on its volume.
+- If you need another format or partition layout, ask your storage administrator to provide the disk.
+
+### If the connection to the server drops while you save
+
+If the connection to the server drops while a file is being saved, Kurazuna reconnects automatically. After reconnecting, Kurazuna asks the server to confirm that the writes sent before the connection dropped have finished, and continues saving only after the server answers. This is the same for disks with 512-byte sectors and disks with 4K sectors.
+
+In testing, Kurazuna reconnected automatically in the following cases (tgt and LIO are Linux iSCSI targets), and the saved file matched what was written:
+
+- APFS disks with 512-byte sectors: a disconnection of about 5 seconds while saving, a server restart (tgt), the server stopped for about 60 seconds (tgt), and a write delayed by about 50 seconds at the server (LIO)
+- APFS disks with 4K sectors: a disconnection of about 5 seconds while saving, a write that the server hadn’t finished when the connection dropped, and a lost answer to a sync
+- ExFAT disks with 4K sectors: a disconnection of about 5 seconds while saving and a write that the server hadn’t finished (the latter checked only with tgt on macOS 27.3 beta 2)
+
+Kurazuna was seen waiting for an earlier write that was still unfinished at the server only with tgt. LIO didn’t accept the new connection until it had finished the earlier write, so Kurazuna never had to wait.
+
+**If the connection can’t be restored.** If the connection can’t be restored for about two minutes, Kurazuna stops writing to the disk. On disks with 512-byte sectors, the beta 2 release build was seen to stop writing when the server kept refusing the connection (after about 120 seconds) and when the server stopped answering (after about 121 seconds with tgt and 126 to 128 seconds with LIO). On disks with 4K sectors, a server that stopped answering was tested with a development build that has the same code as beta 2. Writing doesn’t resume automatically when the server comes back. Data that the saving app was told had been saved may then be missing from the file.
+
+- On disks with 4K sectors, the ordinary sync (`fsync`) that waited about two minutes until Kurazuna stopped writing reported success, and the writes and ordinary syncs after it also reported success for a while. Only later writes and the full sync (`F_FULLFSYNC`) reported the failure. The file wasn’t kept on the disk, and even data whose sync had succeeded before the connection dropped couldn’t be read.
+- On disks with 512-byte sectors, the ordinary sync (`fsync`) that was waiting reported the failure when Kurazuna stopped writing. When only ordinary syncs were requested after each save, even the data reported as saved before then was missing from the file in testing. That everything reported as saved was in the file when the app asked for a full sync (`F_FULLFSYNC`) after each save was checked only on a version from before the reconnection change.
+
+Eject the disk as described in “When Kurazuna stops writing to a disk” below, connect it again and check the files you saved most recently.
+
+**Sleep.** What happens when your Mac sleeps while a file is being saved hasn’t been tested. Let the save finish before you put your Mac to sleep.
+
+### Apps that save through memory-mapped files
+
+In apps that save a file by mapping it into memory, the first sync can report success even when the server refuses the write. This happened with APFS, ExFAT and Mac OS Extended on disks with 512-byte sectors, and with APFS and ExFAT on disks with 4K sectors. If Kurazuna has stopped writing to a disk, the most recently saved files may not be on the disk. Eject the disk as described below, connect it again and check the files.
+
+### When Kurazuna stops writing to a disk
+
+Kurazuna stops writing to a disk when a write to the server fails or when the connection can’t be restored. In testing, when the server refused a write or when Kurazuna stopped an erase or partitioning of a disk with 4K sectors, the disk’s row showed “Connection interrupted” and a warning about the file being saved within about 6 seconds if the Kurazuna window was in front. The same appeared when the connection couldn’t be restored. Whether you’re told that writing stopped when the Kurazuna window isn’t on screen hasn’t been tested. If you think something went wrong while saving, open the Kurazuna window and check the disk.
+
+After Kurazuna stops writing to a disk, your Mac still shows the files on it. What you see or open then may include changes that weren’t saved to the server, and some files may not open. In testing, after the disk was connected again, the files showed their contents from before the save. Don’t rely on files in this state.
+
+To eject the disk:
+
+1. If an app has documents open, save them to another disk.
+2. In the Kurazuna window, click Force Eject… in the disk’s row.
+3. In the confirmation, click Force Eject. Any changes not saved to the disk are lost.
+4. Check the server, connect the disk again, then check the files you saved most recently.
+
+If you click Eject first, a message says that the disk couldn’t be ejected, and you can click Force Eject… there instead. Ejecting took about 20 seconds in one test.
+
+### Encrypted APFS volumes
+
+An encrypted APFS volume stayed locked after the disk was connected, and no password prompt appeared. After the volume was unlocked in Terminal with `diskutil apfs unlockVolume` and the volume’s identifier, it was mounted and could be read and written. Unlocking in Disk Utility hasn’t been tested.
+
+### Disks reported as removable
+
+Whatever their sector size, disks that the server reports as removable don’t reconnect automatically after a network interruption or after your Mac wakes from sleep; they stop instead. Force eject the disk as described above, then connect it again. This behavior hasn’t been checked with a real server.
+
+### What was tested
+
+The behavior on this page was checked only with tgt and LIO, two iSCSI targets for Linux, on macOS 27.2.1 and macOS 27.3 beta 2, with one run per condition. Testing used pre-release builds, and the final checks used the beta 2 release build itself. Some conditions were checked only with pre-release builds, on only one of the macOS versions or with only one of the targets. The behavior on this page hasn’t been checked with commercial NAS devices, Windows Server or other iSCSI targets.

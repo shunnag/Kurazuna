@@ -34,9 +34,10 @@ public final class ISCSIFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
         let credentials = KeychainCredentialStore.sharedForCurrentBundle()
         resources = KeychainMountResourceStore.sharedForCurrentBundle()
         controller = ResourceController(
-            opener: { descriptor, readOnly in
+            mountOpener: { mount, readOnly in
                 try await LUNVolumeFactory.open(
-                    descriptor, readOnly: readOnly, credentials: credentials)
+                    mount.descriptor, readOnly: readOnly, credentials: credentials,
+                    writeOffer: mount.offer)
             }, mountTiming: .system, abandonment: .system)
         super.init()
     }
@@ -100,7 +101,25 @@ public final class ISCSIFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
             volume = try await controller.load(
                 resourceURL: url, readOnly: readOnly,
                 onLoaded: { [self] in containerStatus = .ready },
-                resolve: { try await resources.descriptor(for: url) })
+                resolve: {
+                    if let reference = try? ConnectionResourceReference(url: url) {
+                        return try await Self.resolve(
+                            reference, from: resources, readOnly: readOnly)
+                    }
+                    let descriptor = try await resources.descriptor(for: url)
+                    if resources is KeychainMountResourceStore && !readOnly
+                        && !descriptor.readOnly
+                    {
+                        let mount = try await Self.resolve(
+                            ConnectionResourceReference(descriptor: descriptor),
+                            from: resources, readOnly: false)
+                        guard mount.descriptor == descriptor, mount.offer != nil else {
+                            throw POSIXError(.EACCES)
+                        }
+                        return mount
+                    }
+                    return (descriptor, nil)
+                })
         } else if let block = resource as? FSBlockDeviceResource {
             let binding = try BlockMountResourceBinding.read(block)
             let check = LoadedBlockResourceCheck(resource: block, binding: binding)
@@ -125,13 +144,24 @@ public final class ISCSIFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
             withdrawn: { await Self.isWithdrawn(reference, from: resources) },
             onLoaded: { [self] in containerStatus = .ready },
             resolve: {
-                let descriptor = try await resources.resolve(reference)
-                try reference.validate(descriptor)
-                guard binding.isWritable || readOnly || descriptor.readOnly else {
+                let mount = try await Self.resolve(reference, from: resources, readOnly: readOnly)
+                guard binding.isWritable || readOnly || mount.descriptor.readOnly else {
                     throw POSIXError(.EROFS)
                 }
-                return descriptor
+                return mount
             })
+    }
+
+    private static func resolve(
+        _ reference: ConnectionResourceReference, from resources: any MountResourceStore,
+        readOnly: Bool
+    ) async throws -> ResourceController.Mount {
+        if let store = resources as? KeychainMountResourceStore {
+            return try await store.resolveMount(reference, readOnly: readOnly)
+        }
+        let descriptor = try await resources.resolve(reference)
+        try reference.validate(descriptor)
+        return (descriptor, nil)
     }
 
     /// Whether the app has withdrawn this mount's resource: only a definite "not found" counts.

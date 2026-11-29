@@ -13,13 +13,16 @@ public struct OwnedReservationBinding: Codable, Sendable, Equatable {
     public let logicalUnitNames: Data
     public let blockCount: UInt64
     public let blockSize: UInt32
-    public let quiescenceID: UUID
+    // Exactly one scope is recorded. A mount intent cannot stand in for an
+    // independently controlled quiescence lease.
+    public let quiescenceID: UUID?
+    public let mountID: UUID?
 
     public init(
         sessionID: UUID, initiatorName: String, targetName: String, isid: [UInt8],
         tsih: UInt16, portalGroup: UInt16, relativeTargetPort: UInt16,
         lun: LogicalUnit, logicalUnitNames: Data,
-        blockCount: UInt64, blockSize: UInt32, quiescenceID: UUID
+        blockCount: UInt64, blockSize: UInt32, quiescenceID: UUID? = nil, mountID: UUID? = nil
     ) throws {
         self.sessionID = sessionID
         self.initiatorName = initiatorName
@@ -33,11 +36,13 @@ public struct OwnedReservationBinding: Codable, Sendable, Equatable {
         self.blockCount = blockCount
         self.blockSize = blockSize
         self.quiescenceID = quiescenceID
+        self.mountID = mountID
         try validate()
     }
 
     public func validate() throws {
-        guard isid.count == 6, tsih != 0, relativeTargetPort != 0, lun.wireBytes.count == 8,
+        guard (quiescenceID == nil) != (mountID == nil), isid.count == 6, tsih != 0,
+            relativeTargetPort != 0, lun.wireBytes.count == 8,
             !initiatorName.isEmpty, initiatorName.utf8.count <= 223,
             !targetName.isEmpty, targetName.utf8.count <= 223,
             !logicalUnitNames.isEmpty, logicalUnitNames.count <= 65_535,

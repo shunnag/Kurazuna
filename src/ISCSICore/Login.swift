@@ -14,10 +14,7 @@ public struct LoginConfiguration: Sendable {
         isid: [UInt8]? = nil, initialCommandSequenceNumber: UInt32 = 1
     ) throws {
         for name in [initiatorName, targetName].compactMap({ $0 }) {
-            guard name.utf8.count <= 223,
-                ["iqn.", "eui.", "naa."].contains(where: name.hasPrefix),
-                name.utf8.allSatisfy({ (33...126).contains($0) && $0 != 61 && $0 != 44 })
-            else { throw ProtocolError.malformed("iSCSI name") }
+            try Self.validateName(name)
         }
         let identifier = isid ?? ([0x80] + (0..<5).map { _ in UInt8.random(in: .min ... .max) })
         guard identifier.count == 6, identifier[0] & 0xC0 == 0x80 else {
@@ -28,6 +25,13 @@ public struct LoginConfiguration: Sendable {
         self.credentials = credentials
         self.isid = identifier
         self.initialCommandSequenceNumber = initialCommandSequenceNumber
+    }
+
+    public static func validateName(_ name: String) throws {
+        guard name.utf8.count <= 223,
+            ["iqn.", "eui.", "naa."].contains(where: name.hasPrefix),
+            name.utf8.allSatisfy({ (33...126).contains($0) && $0 != 61 && $0 != 44 })
+        else { throw ProtocolError.malformed("iSCSI name") }
     }
 }
 

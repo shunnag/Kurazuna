@@ -40,7 +40,7 @@ struct BlockResourceMedia: Sendable, Equatable {
         return try Self(device: device, identifier: identifier, description: description)
     }
 
-    private static func integer(_ number: NSNumber) -> UInt64? {
+    static func integer(_ number: NSNumber) -> UInt64? {
         guard ["q", "Q", "i", "I", "l", "L", "s", "S"].contains(String(cString: number.objCType)),
             number.int64Value > 0
         else { return nil }

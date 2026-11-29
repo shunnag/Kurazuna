@@ -8,6 +8,7 @@ enum VolumeLifecycleDiagnostics {
         case open, close, synchronize, unmount, deactivate, shutdown
         case cacheOpen, cacheUpgrade, cacheGrant, cacheClose
         case recoverSynchronization
+        case reclaimDisplacedItem
     }
 
     enum Phase: String, Codable, Sendable { case begin, finished }

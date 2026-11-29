@@ -84,10 +84,14 @@ def require_probe_build(binary_dir, binary_name, identity):
         assert configuration != "release", f"A release-configuration probe tests the release app: {binary_dir}"
 
 
-def write_fixture_manifest(root, file_system):
+def write_fixture_manifest(root, file_system, *, companion_exfat=False):
     assert file_system in FIXTURE_IMAGES
+    manifest = {"fileSystem": file_system}
+    if companion_exfat:
+        assert file_system == "hfsplus"
+        manifest["companionExFAT"] = True
     with os.fdopen(os.open(root / "Fixture.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as output:
-        json.dump({"fileSystem": file_system}, output)
+        json.dump(manifest, output)
         output.write("\n")
 
 
@@ -467,10 +471,22 @@ def target_server(module, memory, read_write=False, chap=False, write_fault=None
                 trace_path.chmod(0o600)
 
 
+def select_fullsync_snapshot(root, cutoff, current, historical_snapshot, filename="Stable.img"):
+    selected = historical_snapshot(root / filename, cutoff)
+    assert (selected["cutoffNS"] == cutoff
+            and type(selected["selectedResponseNS"]) is int
+            and 0 < selected["selectedResponseNS"] <= cutoff
+            and 0 < selected["selectedWrites"] <= current["writes"]), \
+        "Historical snapshot is not a synchronized prefix before API return"
+    assert hashlib.sha256((root / filename).read_bytes()).hexdigest() == selected["sha256"]
+    print("PASS: selected target GOOD flush prefix before native fullfsync return: "
+          + json.dumps(selected), flush=True)
+
+
 def run_mount_probe(arguments, counters, root, disconnection=None, write_fault=None, soak_seconds=None,
                     target_heartbeats=False, after_ejection=None, timeout_seconds=180, memory_control=False,
                     deferred_sense=False, before_filesystem_write=None, after_checkpoint=None,
-                    synchronization_boundaries=False, historical_snapshot=None):
+                    synchronization_boundaries=False, historical_snapshot=None, environment=None):
     """Audit live fixture checkpoints before I/O completion and ejection."""
     baseline = None
     # A lost connection is recovered (RecoveringSession): a closed connection is redone on a new
@@ -483,8 +499,7 @@ def run_mount_probe(arguments, counters, root, disconnection=None, write_fault=N
                   (("before-live-raw-read", "disconnect", "after-recovery")
                   if disconnection else ("before-fsync", "after-fsync", "before-fullfsync", "after-fullfsync")))))
     if synchronization_boundaries:
-        assert not any((disconnection, write_fault, soak_seconds, memory_control,
-                        after_ejection, before_filesystem_write))
+        assert not any((disconnection, write_fault, soak_seconds, memory_control, after_ejection))
         assert after_checkpoint is not None
         phase_names = ("sync-boundaries",)
     if after_ejection is not None:
@@ -497,7 +512,7 @@ def run_mount_probe(arguments, counters, root, disconnection=None, write_fault=N
     cut = None
     failure = None
     with subprocess.Popen(arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT) as process:
+                          stderr=subprocess.STDOUT, env=environment) as process:
         try:
             timeout = timeout_seconds + (soak_seconds + 32 if soak_seconds else 0)
             deadline = time.monotonic() + timeout
@@ -620,15 +635,7 @@ def run_mount_probe(arguments, counters, root, disconnection=None, write_fault=N
                                 cutoff = checkpoint.get("fullsyncReturnedNS")
                                 assert (type(cutoff) is int and 0 < cutoff <= checkpoint["uptimeNS"]), \
                                     "Exact native fullfsync return timestamp is required"
-                                selected = historical_snapshot(root / "Stable.img", cutoff)
-                                assert (selected["cutoffNS"] == cutoff
-                                        and type(selected["selectedResponseNS"]) is int
-                                        and 0 < selected["selectedResponseNS"] <= cutoff
-                                        and 0 < selected["selectedWrites"] <= current["writes"]), \
-                                    "Historical snapshot is not a synchronized prefix before API return"
-                                assert hashlib.sha256((root / "Stable.img").read_bytes()).hexdigest() == selected["sha256"]
-                                print("PASS: selected target GOOD flush prefix before native fullfsync return: "
-                                      + json.dumps(selected), flush=True)
+                                select_fullsync_snapshot(root, cutoff, current, historical_snapshot)
                             elif current["durableWrites"] < current["writes"]:
                                 error = "The post-F_FULLFSYNC checkpoint includes writes beyond the target's synchronized prefix"
                             elif current["writes"] == 0 and not memory_control:

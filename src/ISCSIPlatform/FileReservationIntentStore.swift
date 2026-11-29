@@ -38,6 +38,7 @@ public final class FileReservationIntentStore: OwnedReservationIntentStore, @unc
     private let synchronize: @Sendable (Int32) throws -> Void
     private let name = "ReservationIntents.json"
     private let limit = 16 * 1024 * 1024
+    private let maximumIntents = 128
     private var uncertain = false
     private var observed: [OwnedReservationIntent]?
     private var observedIdentity: DocumentIdentity?
@@ -107,7 +108,7 @@ public final class FileReservationIntentStore: OwnedReservationIntentStore, @unc
             guard !uncertain else { throw ProtocolError.invalidState }
             try intent.validate()
             var current = try read()
-            guard intent.phase == .prepared, intent.revision == 0, current.count < 128,
+            guard intent.phase == .prepared, intent.revision == 0,
                 !current.contains(where: { $0.id == intent.id || $0.key == intent.key }),
                 !current.contains(where: {
                     $0.phase != .released
@@ -116,6 +117,16 @@ public final class FileReservationIntentStore: OwnedReservationIntentStore, @unc
                                 && $0.binding.lun == intent.binding.lun))
                 })
             else { throw ProtocolError.invalidState }
+            if current.count == maximumIntents {
+                // A normal eject has already confirmed release and unregistration on the
+                // original nexus. Replace one completed mount record in the same publication.
+                guard intent.binding.mountID != nil,
+                    let oldest = current.firstIndex(where: {
+                        $0.binding.mountID != nil && $0.phase == .released
+                    })
+                else { throw ProtocolError.invalidState }
+                current.remove(at: oldest)
+            }
             current.append(intent)
             try publish(current)
         }
@@ -180,7 +191,7 @@ public final class FileReservationIntentStore: OwnedReservationIntentStore, @unc
         try verifyPath(name, descriptor: fd)
         try verifyDirectory()
         let document = try JSONDecoder().decode(Document.self, from: Data(bytes))
-        guard document.version == 1, document.intents.count <= 128,
+        guard document.version == 1, document.intents.count <= maximumIntents,
             Set(document.intents.map(\.id)).count == document.intents.count,
             Set(document.intents.map(\.key)).count == document.intents.count
         else { throw ProtocolError.malformed("reservation intent store") }

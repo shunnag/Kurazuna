@@ -121,15 +121,8 @@ private func mountingUsesTheInspectedEndpointAndRetainsCredentialsUntilItsRecord
                     capacity: try DiskCapacity(readCapacity16: Data(capacity)),
                     isWriteProtected: protected))),
         connectionAddress: address)
-    func finish() async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-        while model.busy {
-            guard ContinuousClock.now < deadline else { throw ProtocolError.timedOut }
-            try await Task.sleep(for: .milliseconds(1))
-        }
-    }
     model.connect(disk, server: server)
-    try await finish()
+    await model.waitForCurrentOperation()
     let mounted = try #require(await mounts.mounted.first)
     let copy = try #require(await credentials.copied.first)
     #expect(mounted.portal == address.portal && mounted.portalGroupTag == 17)
@@ -161,19 +154,19 @@ private func mountingUsesTheInspectedEndpointAndRetainsCredentialsUntilItsRecord
         model.credentialCleanupNeeded = true
         #expect(!model.credentialCleanupNeedsEject)
         model.retryCredentialCleanup()
-        try await finish()
+        await model.waitForCurrentOperation()
         #expect(!model.credentialCleanupNeeded)
         #expect(await credentials.values[copy.account] != nil)
         #expect(settings.load().pendingCredentialRemovals == [copy])
     }
     model.eject(try #require(model.attached.first))
-    try await finish()
+    await model.waitForCurrentOperation()
     if fault == 2 || fault == 3 {
         #expect(model.attached.count == 1)
         #expect(await credentials.values[copy.account] != nil)
         await mounts.allow()
         model.eject(try #require(model.attached.first))
-        try await finish()
+        await model.waitForCurrentOperation()
     }
     #expect(model.attached.isEmpty)
     #expect(await credentials.values[copy.account] == nil)

@@ -47,6 +47,14 @@ actor FakeBackend: AttachmentBackend {
     func setUntracked(_ urls: [URL]) { untracked = urls }
     func setInventoryFailure(_ fails: Bool) { inventoryFails = fails }
     func setConnectionState(_ state: DiskConnectionState) { connectionState = state }
+    private var answersHints = false
+    /// Without this, the backend has no cheaper check than an inspection, as by default.
+    func answerHints(_ answers: Bool) { answersHints = answers }
+    func connectionStateHint(_ descriptor: ConnectionDescriptor, at bridgeURL: URL)
+        -> DiskConnectionState?
+    {
+        answersHints ? connectionState : nil
+    }
     func pauseNextInspection(_ pause: HealthInspectionPause) { inspectionPause = pause }
     func setInspectionFailure(_ fails: Bool) { inspectionFails = fails }
     func setMountFailure(_ failure: AttachmentError?) { mountFailure = failure }

@@ -7,6 +7,10 @@ import ISCSIPlatform
 import Observation
 import Security
 
+#if KURAZUNA_NATIVE_SCSI
+    import ISCSINativeSCSI
+#endif
+
 struct FoundDisk: Identifiable, Sendable, Equatable {
     let targetName: String
     let inspection: LogicalUnitInspection
@@ -69,6 +73,12 @@ extension AttachedDisk {
         guard !needsCleanup, connectionState == .connected, let attachment else { return false }
         return attachment.volumeURLs.isEmpty
     }
+
+    var warnsAboutUnsavedChanges: Bool {
+        (nativeControllerIdentifier == nil || ownsNativePublication) && !descriptor.readOnly
+            && !needsCleanup
+            && (connectionState == .interrupted || connectionState == .closed)
+    }
 }
 
 struct ServerRemovalRequest: Identifiable, Sendable, Equatable {
@@ -82,6 +92,7 @@ struct ReadOnlyConnectionRequest: Identifiable, Sendable, Equatable {
     let server: ServerProfile
     let disk: FoundDisk
     let identity: InitiatorIdentity
+    var retainedWriterIDs: Set<UUID> = []
 }
 
 private enum ReadOnlyConnectionError: Error { case contextChanged }
@@ -138,6 +149,19 @@ enum FindingDisksAuthenticationChoice: Int, CaseIterable, Sendable {
     }
 }
 
+extension MountResourceCleanupError {
+    fileprivate var holdsImageWriteReservation: Bool {
+        (underlying as? NativeWriteAdmissionError) == .imageWriterReserved
+    }
+
+    fileprivate static var retainedWriteMessage: String {
+        String(
+            localized:
+                "Kurazuna is keeping write access blocked because it couldn’t confirm that a previous disk image connection ended safely. Before recovering files, ask the storage administrator to block new writes from all computers and confirm that earlier writes have finished."
+        )
+    }
+}
+
 struct AppIssue: Identifiable {
     enum Context: Sendable {
         case general
@@ -148,6 +172,7 @@ struct AppIssue: Identifiable {
         /// under Connection. Only a login the server closed has its own message here.
         case viewingDisks(ServerProfile, disksConnected: Bool = false)
         case connectingDisk
+        case mountingReadOnlyVolumes
         case ejectingDisk(
             String, connectionState: DiskConnectionState = .unknown, id: UUID? = nil)
     }
@@ -365,7 +390,10 @@ struct AppIssue: Identifiable {
         readOnlyConnectionRequest: ReadOnlyConnectionRequest? = nil
     ) {
         switch error {
-        case AttachmentError.readOnlyGeometryRequired, AttachmentError.writeCompletionUnavailable:
+        case AttachmentError.readOnlyGeometryRequired, AttachmentError.readOnlyHFSPlusRequired,
+            AttachmentError.readOnlyContentRequired, AttachmentError.targetWriteProtected,
+            AttachmentError.damagedPartitionMap,
+            AttachmentError.writeCompletionUnavailable, is NativeWriteAdmissionError:
             if case .connectingDisk = context {
                 self.readOnlyConnectionRequest = readOnlyConnectionRequest
             } else {
@@ -377,7 +405,7 @@ struct AppIssue: Identifiable {
         let diskName: String?
         let connectionState: DiskConnectionState
         switch context {
-        case .general, .findingDisks, .viewingDisks, .connectingDisk:
+        case .general, .findingDisks, .viewingDisks, .connectingDisk, .mountingReadOnlyVolumes:
             diskName = nil
             connectionState = .unknown
         case .ejectingDisk(let name, let state, _):
@@ -431,7 +459,9 @@ struct AppIssue: Identifiable {
         } else if let cleanup = error as? MountResourceCleanupError {
             let cause = cleanup.underlying as NSError
             title = String(localized: "Connection Information Couldn’t Be Removed")
-            if cause.domain == NSOSStatusErrorDomain,
+            if cleanup.holdsImageWriteReservation {
+                message = MountResourceCleanupError.retainedWriteMessage
+            } else if cause.domain == NSOSStatusErrorDomain,
                 cause.code == Int(errSecInteractionNotAllowed)
             {
                 message = String(
@@ -480,11 +510,36 @@ struct AppIssue: Identifiable {
             message = String(localized: "Close the other copy of Kurazuna, then click Check Again.")
         } else if error is VolumeMountIssue {
             title = String(localized: "Volumes Couldn’t Be Mounted")
+            if case .mountingReadOnlyVolumes = context {
+                message = String(
+                    localized:
+                        "The disk is connected read-only. Ask your storage administrator for a copy of the disk to recover files from an unmounted volume."
+                )
+            } else {
+                message = String(
+                    localized:
+                        "The disk is connected, but one or more volumes couldn’t be mounted. Check the disk in Disk Utility."
+                )
+            }
+            recoveryAction = .openDiskUtility
+        } else if error is DiskImageGeometry.PartitionEntryChecksumError
+            || (error as? ProtocolError) == DiskImageGeometry.ambiguousSectorUnits
+        {
+            title = String(localized: "The Partition Map Couldn’t Be Verified")
+            message = String(
+                localized: "Check the disk’s GUID partition table on the iSCSI server.")
+        } else if case AttachmentError.targetWriteProtected = error {
+            title = String(localized: "Read-Only Connection Required")
             message = String(
                 localized:
-                    "The disk is connected, but one or more volumes couldn’t be mounted. Check the disk in Disk Utility."
+                    "The server reports that this disk is write-protected. Connect read-only to view and copy files."
             )
-            recoveryAction = .openDiskUtility
+        } else if case AttachmentError.damagedPartitionMap = error {
+            title = String(localized: "Read-Only Connection Required")
+            message = String(
+                localized:
+                    "Kurazuna couldn’t verify the disk’s partition map for writing. Connect read-only to inspect the disk in Disk Utility."
+            )
         } else if case AttachmentError.readOnlyGeometryRequired = error {
             title = String(localized: "Read-Only Connection Required")
             message =
@@ -495,6 +550,39 @@ struct AppIssue: Identifiable {
                     localized:
                         "Kurazuna can currently connect this disk only as read-only. To view and copy files, choose Connect Read-Only from the Connect menu."
                 )
+        } else if case AttachmentError.readOnlyHFSPlusRequired = error {
+            title = String(localized: "Read-Only Connection Required")
+            message =
+                self.readOnlyConnectionRequest != nil
+                ? String(
+                    localized:
+                        "This disk uses 4K sectors and contains a Mac OS Extended volume. Kurazuna can write to 4K-sector disks only when every volume is APFS or ExFAT. You can connect read-only to view and copy files."
+                )
+                : String(
+                    localized:
+                        "This disk uses 4K sectors and contains a Mac OS Extended volume. Kurazuna can write to 4K-sector disks only when every volume is APFS or ExFAT. To view and copy files, choose Connect Read-Only from the Connect menu."
+                )
+        } else if case AttachmentError.readOnlyContentRequired = error {
+            title = String(localized: "Read-Only Connection Required")
+            message =
+                self.readOnlyConnectionRequest != nil
+                ? String(
+                    localized:
+                        "Kurazuna can write to 4K-sector disks only when they use a GUID partition map and every volume is APFS or ExFAT. You can connect read-only to view and copy files."
+                )
+                : String(
+                    localized:
+                        "Kurazuna can write to 4K-sector disks only when they use a GUID partition map and every volume is APFS or ExFAT. To view and copy files, choose Connect Read-Only from the Connect menu."
+                )
+        } else if case NativeSCSIController.AccessError.driverNotCurrent = error {
+            title = String(localized: "Check the 4Kn Disk Driver")
+            message = String(
+                localized:
+                    "Open Kurazuna Settings and check the 4Kn disk driver. When the driver is running, choose Check Connections from the Server menu."
+            )
+        } else if let pending = error as? NativeWriteAdmissionError {
+            title = String(localized: "Read-Only Connection Required")
+            message = pending.localizedDescription + "\n\n" + pending.guidance
         } else if case AttachmentError.writeCompletionUnavailable = error {
             title = String(localized: "Read-Only Connection Required")
             message =
@@ -667,6 +755,13 @@ struct AppIssue: Identifiable {
             title = String(localized: "Saved Passwords Couldn’t Be Removed")
             message = String(
                 localized: "Unlock your Mac, then try removing the saved passwords again.")
+        } else if let diskName, connectionState == .interrupted || connectionState == .closed {
+            title = String(localized: "“\(diskName)” Couldn’t Be Ejected")
+            message = String(
+                localized:
+                    "The connection was interrupted, and recent changes may not have been saved. Check the disk in Disk Utility, then try ejecting it again."
+            )
+            recoveryAction = .openDiskUtility
         } else if let diskName {
             title = String(localized: "“\(diskName)” Couldn’t Be Ejected")
             message = String(
@@ -676,7 +771,10 @@ struct AppIssue: Identifiable {
         } else if case SystemCommandError.timedOut = error {
             title = String(localized: "The Operation Couldn’t Be Completed")
             message = String(localized: "The operation took too long. Try again.")
-        } else if case .connectingDisk = context, Self.isExtensionLaunchFailure(error) {
+        } else if case .connectingDisk = context,
+            (error as? AttachmentError) == .diskImagePresentationRequired
+                || Self.isExtensionLaunchFailure(error)
+        {
             let guidance = AppPermissionGuidance()
             title = guidance.launchFailureTitle
             message = guidance.launchFailureMessage
@@ -715,6 +813,8 @@ struct AppIssue: Identifiable {
 
 @MainActor @Observable
 final class AppModel {
+    let nativeDriver = NativeDriverActivation.bundled()
+
     enum ExtensionState: Sendable {
         case checking, unavailable, disabled, differentCopy, readOnlyLocation, ready
 
@@ -746,7 +846,20 @@ final class AppModel {
     private var discoveryPortals: [UUID: Portal] = [:]
     var choices: [String: [FoundDisk]] = [:]
     var attached: [AttachedDisk] = [] {
-        didSet { scheduleForcedReleaseOffer() }
+        didSet {
+            if attached.isEmpty != oldValue.isEmpty {
+                updateConnectionMonitor()
+            } else if !monitorRefreshing, Self.hasCheckedDisk(attached),
+                !Self.hasCheckedDisk(oldValue)
+            {
+                // A disk to check between full checks appeared, for example a writable disk
+                // connected beside read-only ones: check it now rather than after the wait in
+                // progress. The monitor's own refreshes choose their next wait themselves.
+                updateConnectionMonitor()
+            }
+            scheduleForcedReleaseOffer()
+            reportNewDiskInterruptions()
+        }
     }
     var untrackedBridgeURLs: [URL] = []
     var busy = false {
@@ -763,7 +876,11 @@ final class AppModel {
     var extensionState = ExtensionState.checking
     private(set) var isCheckingExtension = false
     var recoveryComplete = false
-    private(set) var resourceCleanupOnly = false
+    private var lastRecoveryState: AttachmentRecoveryState = .needsInspection
+    var resourceCleanupOnly: Bool {
+        lastRecoveryState == .resourceCleanupPending || requiresReadOnlyRecovery
+    }
+    var requiresReadOnlyRecovery: Bool { lastRecoveryState == .retainedImageWriteReservation }
     var showingServerEditor = false
     private(set) var editingServer: ServerProfile?
     var credentialCleanupNeeded = false
@@ -783,7 +900,13 @@ final class AppModel {
     private var operationID: UUID?
     private var connectionRevision = UUID()
     private var mountedRedirectEpoch: UInt64 = 0
-    private var monitorID: UUID?
+    @ObservationIgnored private var connectionMonitor: Task<Void, Never>?
+    @ObservationIgnored private let connectionHealthDelay: @Sendable (Duration) async throws -> Void
+    @ObservationIgnored private let connectionHealthClock: @Sendable () -> ContinuousClock.Instant
+    /// The monitor is observing every disk in full; see `updateConnectionMonitor`.
+    @ObservationIgnored private var monitorRefreshing = false
+    @ObservationIgnored private var reportedInterruptions: Set<UUID> = []
+    private let requestDiskAttention: @MainActor () -> Void
     private var extensionCheckID: UUID?
     private var pendingExtensionChecks = 0
     private let extensionCheck: @MainActor @Sendable () async throws -> ExtensionState
@@ -844,12 +967,23 @@ final class AppModel {
         activationNotifications: NotificationCenter = .default,
         retryDelay: @escaping @Sendable (Duration) async throws -> Void = {
             try await Task.sleep(for: $0)
+        },
+        connectionHealthDelay: @escaping @Sendable (Duration) async throws -> Void = {
+            try await Task.sleep(for: $0, tolerance: ConnectionHealthSchedule.tolerance(for: $0))
+        },
+        connectionHealthClock: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+        requestDiskAttention: @escaping @MainActor () -> Void = {
+            guard let app = NSApp, !app.isActive else { return }
+            app.requestUserAttention(.informationalRequest)
         }
     ) {
+        self.requestDiskAttention = requestDiskAttention
         self.waitUntil = waitUntil
         self.unlockNotifications = unlockNotifications
         self.activationNotifications = activationNotifications
         self.retryDelay = retryDelay
+        self.connectionHealthDelay = connectionHealthDelay
+        self.connectionHealthClock = connectionHealthClock
         self.coordinator = coordinator
         self.configuration = configuration
         self.credentials = credentials
@@ -887,9 +1021,34 @@ final class AppModel {
     var selectedServer: ServerProfile? { servers.first(where: { $0.id == selectedServerID }) }
     var identityName: String { document?.identity.name ?? "" }
     var canConnect: Bool {
-        document != nil && extensionState == .ready && !isCheckingExtension && !busy
+        connectionActionsAvailable && !connectionStatusNeedsAttention && extensionState == .ready
+    }
+    private var connectionActionsAvailable: Bool {
+        document != nil && !isCheckingExtension && !busy
             && loadTask == nil
-            && !connectionStatusNeedsAttention && serverRemovalRequest == nil
+            && serverRemovalRequest == nil
+    }
+    private func nativeDriverReady(for disk: FoundDisk) -> Bool {
+        #if KURAZUNA_NATIVE_SCSI
+            Self.canUseNativeDriver(
+                logicalBlockSize: disk.information?.capacity.blockSize,
+                extensionState: extensionState, driverStatus: nativeDriver?.status)
+        #else
+            false
+        #endif
+    }
+    static func canUseNativeDriver(
+        logicalBlockSize: UInt32?, extensionState: ExtensionState,
+        driverStatus: NativeDriverActivation.Status?
+    ) -> Bool {
+        (extensionState == .ready || extensionState == .disabled)
+            && logicalBlockSize == 4096 && driverStatus == .running
+    }
+    func canConnect(_ disk: FoundDisk, readOnly: Bool = false) -> Bool {
+        disk.information != nil && connectionActionsAvailable
+            && (!connectionStatusNeedsAttention
+                || (requiresReadOnlyRecovery && (readOnly || disk.isWriteProtected)))
+            && (extensionState == .ready || nativeDriverReady(for: disk))
     }
     var connectionStatusNeedsAttention: Bool {
         !recoveryComplete || attached.contains(where: \.verificationFailed)
@@ -912,20 +1071,25 @@ final class AppModel {
     var canFindDisksOnSelectedServer: Bool { selectedServer != nil && canRunMenuCommand }
     /// When the only problem is connection information that couldn't be removed from disks
     /// that are already disconnected, why it couldn't be removed, for each such disk.
-    private var resourceCleanupCauses: [NSError]? {
+    private var resourceCleanupCauses: [MountResourceCleanupError]? {
         let pending = attached.filter(\.verificationFailed)
         guard resourceCleanupOnly, untrackedBridgeURLs.isEmpty, !pending.isEmpty,
             pending.allSatisfy({ $0.resourceCleanupError != nil })
         else { return nil }
-        return pending.compactMap(\.resourceCleanupError).map { $0.underlying as NSError }
+        return pending.compactMap(\.resourceCleanupError)
     }
 
-    nonisolated private static func isLockedKeychain(_ cause: NSError) -> Bool {
-        cause.domain == NSOSStatusErrorDomain && cause.code == Int(errSecInteractionNotAllowed)
+    nonisolated private static func isLockedKeychain(_ cleanup: MountResourceCleanupError) -> Bool {
+        let cause = cleanup.underlying as NSError
+        return cause.domain == NSOSStatusErrorDomain
+            && cause.code == Int(errSecInteractionNotAllowed)
     }
 
-    nonisolated private static func isMissingEntitlement(_ cause: NSError) -> Bool {
-        cause.domain == NSOSStatusErrorDomain && cause.code == Int(errSecMissingEntitlement)
+    nonisolated private static func isMissingEntitlement(_ cleanup: MountResourceCleanupError)
+        -> Bool
+    {
+        let cause = cleanup.underlying as NSError
+        return cause.domain == NSOSStatusErrorDomain && cause.code == Int(errSecMissingEntitlement)
     }
 
     /// Whether the only problem is connection information that couldn't be removed because
@@ -937,7 +1101,9 @@ final class AppModel {
     var connectionRecoveryNotice: ConnectionRecoveryNotice {
         if let causes = resourceCleanupCauses {
             let message: String
-            if causes.allSatisfy(Self.isLockedKeychain) {
+            if causes.allSatisfy(\.holdsImageWriteReservation) {
+                message = MountResourceCleanupError.retainedWriteMessage
+            } else if causes.allSatisfy(Self.isLockedKeychain) {
                 message = String(
                     localized:
                         "Connection information couldn’t be removed. Unlock your Mac, then click Check Connections to try again."
@@ -964,17 +1130,36 @@ final class AppModel {
                     "Some connection information couldn’t be verified. Check the disks in Disk Utility before continuing."
             ), actionTitle: String(localized: "Check Again"), showsDiskUtility: true)
     }
-    /// What the quit confirmation says while the connection status needs attention. When every
-    /// disk left is disconnected and only its connection information remains, it says so, as
-    /// the alert after ejecting the disk did; otherwise it asks to check the disks in Disk
-    /// Utility, because which disks are connected isn't known.
+    /// Describe the verified FSKit disks that will survive quitting, or ask for a disk
+    /// inventory check when we cannot establish what remains connected.
     var quitWarning: QuitWarning {
+        if requiresReadOnlyRecovery, untrackedBridgeURLs.isEmpty,
+            attached.contains(where: \.isDetachedReservedImageWriter)
+        {
+            let readers = attached.filter { !$0.isDetachedReservedImageWriter }
+            if !readers.isEmpty,
+                readers.allSatisfy({
+                    $0.descriptor.readOnly && $0.nativeControllerIdentifier == nil
+                        && !$0.needsCleanup && $0.connectionState == .connected
+                        && $0.attachment != nil
+                })
+            {
+                return QuitWarning(
+                    title: String(localized: "Quit Without Ejecting?"),
+                    message: String(
+                        localized:
+                            "Read-only disks stay connected when you quit. To disconnect them first, click Cancel and eject them. Write access remains blocked."
+                    ))
+            }
+        }
         if let causes = resourceCleanupCauses,
             attached.allSatisfy({ $0.resourceCleanupError != nil })
         {
             let several = causes.count > 1
             let message: String
-            if causes.allSatisfy(Self.isLockedKeychain) {
+            if causes.allSatisfy(\.holdsImageWriteReservation) {
+                message = MountResourceCleanupError.retainedWriteMessage
+            } else if causes.allSatisfy(Self.isLockedKeychain) {
                 message =
                     several
                     ? String(
@@ -1040,8 +1225,22 @@ final class AppModel {
         }
         return pending.allSatisfy { accounts.contains($0.account) }
     }
+    /// Every remaining record is a disk proven disconnected that keeps only connection
+    /// information, or a write reservation, for Check Connections or the next launch to remove.
+    private var onlyDisconnectedDisksRemain: Bool {
+        resourceCleanupOnly && untrackedBridgeURLs.isEmpty && !attached.isEmpty
+            && attached.allSatisfy { $0.resourceCleanupError != nil }
+    }
+    /// An update can't affect what a disconnected disk leaves, and may be what removes it.
     var canInstallSoftwareUpdate: Bool {
-        !busy && !connectionStatusNeedsAttention && attached.isEmpty && untrackedBridgeURLs.isEmpty
+        !busy && untrackedBridgeURLs.isEmpty
+            && ((!connectionStatusNeedsAttention && attached.isEmpty)
+                || onlyDisconnectedDisksRemain)
+    }
+    /// A prepared update installs on quit: hold it back only while the inventory is uncertain.
+    var softwareUpdateNeedsDiskCheck: Bool {
+        (connectionStatusNeedsAttention && !onlyDisconnectedDisksRemain)
+            || !untrackedBridgeURLs.isEmpty
     }
 
     var canEditServers: Bool {
@@ -1329,22 +1528,103 @@ final class AppModel {
             in: try applicationSupportDirectory())
     }
 
-    func monitorConnections() async {
-        let id = UUID()
-        monitorID = id
-        defer { if monitorID == id { monitorID = nil } }
-        while !Task.isCancelled, monitorID == id {
-            await refreshConnectionHealth()
-            guard monitorID == id else { return }
-            do {
-                try await Task.sleep(
-                    for: NSApplication.shared.isActive ? .seconds(15) : .seconds(60))
-            } catch { return }
+    deinit {
+        connectionMonitor?.cancel()
+    }
+
+    private func reportNewDiskInterruptions() {
+        // A stopped writer cannot resume. Keep its ID through temporary gaps in
+        // verification, until ejection removes that attachment.
+        reportedInterruptions.formIntersection(attached.map(\.id))
+        let stopped = Set(attached.filter(\.warnsAboutUnsavedChanges).map(\.id))
+        guard !stopped.isSubset(of: reportedInterruptions) else { return }
+        reportedInterruptions.formUnion(stopped)
+        requestDiskAttention()
+    }
+
+    /// How often the health monitor wakes, and how often it observes every disk in full: every
+    /// 15 s in the foreground and every 60 s in the background. While a disk is checked between
+    /// full checks (`AttachedDisk.isCheckedBetweenHealthRefreshes`: a writable disk the file
+    /// system extension serves, last seen connected or reconnecting) it also wakes every few
+    /// seconds, in the foreground and in the background, to read each such disk's connection
+    /// state: one attribute read per disk, with the usual deadline. A disk whose writes
+    /// stopped, for example after its guard refused a write, is then shown within seconds
+    /// rather than at the next full check.
+    struct ConnectionHealthSchedule: Equatable {
+        /// Between full checks, while a disk is checked between them.
+        static let writableCheckInterval = Duration.seconds(3)
+        /// How late that wake may come, so that the system can combine it with other work.
+        static let writableCheckTolerance = Duration.seconds(1)
+        let wait: Duration
+        let refresh: Duration
+
+        init(checked: Bool, active: Bool) {
+            refresh = active ? .seconds(15) : .seconds(60)
+            wait = checked ? min(Self.writableCheckInterval, refresh) : refresh
+        }
+
+        /// Whether a wake can come before a full check is due.
+        var checksBetween: Bool { wait < refresh }
+
+        static func tolerance(for wait: Duration) -> Duration? {
+            wait <= writableCheckInterval ? writableCheckTolerance : nil
         }
     }
 
+    nonisolated static func hasCheckedDisk(_ disks: [AttachedDisk]) -> Bool {
+        disks.contains { $0.isCheckedBetweenHealthRefreshes }
+    }
+
+    private func connectionHealthSchedule(cheapChecks: Bool) -> ConnectionHealthSchedule {
+        ConnectionHealthSchedule(
+            checked: cheapChecks && Self.hasCheckedDisk(attached),
+            active: NSApp?.isActive == true)
+    }
+
+    // The app owns attached disks even when its last window is closed.
+    private func updateConnectionMonitor() {
+        connectionMonitor?.cancel()
+        connectionMonitor = nil
+        guard !attached.isEmpty, coordinator != nil else { return }
+        let delay = connectionHealthDelay
+        let now = connectionHealthClock
+        connectionMonitor = Task { [weak self] in
+            // A full check is due by the clock, so late wakes can't postpone it.
+            var lastRefresh = now()
+            // Off after a wake that found nothing to check cheaply, until the next full check.
+            var cheapChecks = true
+            while !Task.isCancelled {
+                guard let schedule = self?.connectionHealthSchedule(cheapChecks: cheapChecks)
+                else { return }
+                do { try await delay(schedule.wait) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                var refresh = !schedule.checksBetween || now() - lastRefresh >= schedule.refresh
+                if !refresh {
+                    switch await connectionHealthChanged() {
+                    case true?: refresh = true
+                    case false?: break
+                    case nil: cheapChecks = false
+                    }
+                }
+                guard refresh, !Task.isCancelled else { continue }
+                lastRefresh = now()
+                cheapChecks = true
+                monitorRefreshing = true
+                await refreshConnectionHealth()
+                monitorRefreshing = false
+            }
+        }
+    }
+
+    /// The cheap check between full ones (`ConnectionHealthSchedule`): nil when there was
+    /// nothing to check this way.
+    private func connectionHealthChanged() async -> Bool? {
+        guard !Task.isCancelled, !busy, let coordinator, !attached.isEmpty else { return false }
+        return await coordinator.healthRefreshSuggested()
+    }
+
     func refreshConnectionHealth() async {
-        guard !busy, let coordinator, !attached.isEmpty else { return }
+        guard !Task.isCancelled, !busy, let coordinator, !attached.isEmpty else { return }
         let revision = connectionRevision
         let epoch = mountedRedirectEpoch
         await coordinator.refreshHealth()
@@ -1357,6 +1637,19 @@ final class AppModel {
         applyRecoveryState(recoveryState)
         await synchronizeMountedRedirectContext()
         await rememberMountedRedirects(epoch: epoch)
+    }
+
+    func showInFinder(_ volume: URL, on disk: AttachedDisk) {
+        Task {
+            do {
+                let destination = try await disk.finderDirectory(for: volume)
+                guard let current = attached.first(where: { $0.id == disk.id }),
+                    current.descriptor == disk.descriptor, !current.needsCleanup,
+                    current.connectionState == .connected, current.attachment == disk.attachment
+                else { throw AttachmentError.ownershipUnverified }
+                NSWorkspace.shared.open(destination)
+            } catch { issue = AppIssue(error) }
+        }
     }
 
     func openDiskUtility() {
@@ -1377,8 +1670,15 @@ final class AppModel {
 
     private func applyRecoveryState(_ state: AttachmentRecoveryState) {
         recoveryComplete = state == .ready
-        resourceCleanupOnly = state == .resourceCleanupPending
+        lastRecoveryState = state
     }
+
+    /// Image writers reserve this Mac only in a build that can publish native SCSI writers.
+    #if KURAZUNA_NATIVE_SCSI
+        nonisolated static let excludesNativeWriters = true
+    #else
+        nonisolated static let excludesNativeWriters = false
+    #endif
 
     private func restoreConnections() async throws {
         guard let supportURL else { throw ProtocolError.invalidState }
@@ -1386,8 +1686,9 @@ final class AppModel {
             let root = supportURL.appendingPathComponent("Mounts", isDirectory: true)
             do {
                 let journal = try FileAttachmentJournal(directory: supportURL, bridgeRoot: root)
-                coordinator = try AttachmentCoordinator(
-                    backend: SystemAttachmentBackend(root: root), journal: journal)
+                let backend = SystemAttachmentBackend(
+                    root: root, excludesNativeWriters: Self.excludesNativeWriters)
+                coordinator = try AttachmentCoordinator(backend: backend, journal: journal)
             } catch let error as POSIXError where error.code == .EWOULDBLOCK {
                 throw error
             } catch { throw AttachmentError.journalUnreadable }
@@ -1424,6 +1725,7 @@ final class AppModel {
     }
 
     private func refreshExtensionState(recheckAfterSubmission: Bool = false) async {
+        nativeDriver?.refresh()
         let id = UUID()
         extensionCheckID = id
         isCheckingExtension = true
@@ -1771,14 +2073,24 @@ final class AppModel {
     /// Connects one disk. A read-only request applies only to this attempt; a write-protected
     /// disk always connects read-only. A writable attempt may offer a read-only retry.
     func connect(_ disk: FoundDisk, server: ServerProfile, readOnly: Bool = false) {
-        guard canConnect, disk.information != nil else { return }
         let requestedReadOnly = readOnly || disk.isWriteProtected
-        let recovery = (document?.identity).map {
-            ReadOnlyConnectionRequest(server: server, disk: disk, identity: $0)
+        guard canConnect(disk, readOnly: requestedReadOnly) else { return }
+        let request = document.map {
+            ReadOnlyConnectionRequest(
+                server: server, disk: disk, identity: $0.identity,
+                retainedWriterIDs: retainedWriterIDs)
         }
-        startConnection(
-            disk, server: server, readOnly: requestedReadOnly,
-            recovery: requestedReadOnly ? nil : recovery)
+        if requiresReadOnlyRecovery {
+            guard let request, isCurrentReadOnlyConnection(request) else {
+                issue = AppIssue(ReadOnlyConnectionError.contextChanged)
+                return
+            }
+            startConnection(disk, server: server, readOnly: true, retry: request)
+        } else {
+            startConnection(
+                disk, server: server, readOnly: requestedReadOnly,
+                recovery: requestedReadOnly ? nil : request)
+        }
     }
 
     func cancelReadOnlyConnection(_ request: ReadOnlyConnectionRequest) {
@@ -1789,7 +2101,7 @@ final class AppModel {
     func confirmReadOnlyConnection(_ request: ReadOnlyConnectionRequest) {
         guard issue?.readOnlyConnectionRequest == request else { return }
         issue = nil  // Consume before starting work; repeated actions cannot start another attempt.
-        guard canConnect, isCurrentReadOnlyConnection(request) else {
+        guard canConnect(request.disk), isCurrentReadOnlyConnection(request) else {
             issue = AppIssue(ReadOnlyConnectionError.contextChanged)
             return
         }
@@ -1800,14 +2112,22 @@ final class AppModel {
         if issue?.readOnlyConnectionRequest != nil { issue = nil }
     }
 
+    private var retainedWriterIDs: Set<UUID> {
+        Set(attached.filter(\.isDetachedReservedImageWriter).map(\.id))
+    }
+
     private func isCurrentReadOnlyConnection(_ request: ReadOnlyConnectionRequest) -> Bool {
         document?.identity == request.identity && document?.servers.contains(request.server) == true
             && selectedServerID == request.server.id
             && choices[choiceKey(request.server, request.disk.targetName)]?.contains(request.disk)
                 == true
             && request.disk.information != nil && existingConnection(for: request.disk) == nil
-            && recoveryComplete && !connectionStatusNeedsAttention && untrackedBridgeURLs.isEmpty
-            && extensionState == .ready && !isCheckingExtension && !showingServerEditor
+            && request.retainedWriterIDs == retainedWriterIDs
+            && ((!connectionStatusNeedsAttention && recoveryComplete)
+                || (requiresReadOnlyRecovery && !request.retainedWriterIDs.isEmpty))
+            && untrackedBridgeURLs.isEmpty
+            && (extensionState == .ready || nativeDriverReady(for: request.disk))
+            && !isCheckingExtension && !showingServerEditor
             && serverRemovalRequest == nil && forceEjectionRequest == nil
     }
 
@@ -1841,7 +2161,8 @@ final class AppModel {
                 try await configuration?.reload()
                 try await validateReadOnlyConnection(retry)
             }
-            guard extensionState == .ready, !isCheckingExtension else { return }
+            let useNative = nativeDriverReady(for: disk)
+            guard extensionState == .ready || useNative, !isCheckingExtension else { return }
             guard let identity = document?.identity, let coordinator else {
                 throw ProtocolError.invalidState
             }
@@ -1866,18 +2187,36 @@ final class AppModel {
                 if let retry {
                     try await validateReadOnlyConnection(retry)
                 }
-                let descriptor = try ConnectionDescriptor(
-                    profileID: server.id, portal: address.portal,
-                    initiatorName: identity.name, targetName: disk.targetName, lun: disk.lun,
-                    readOnly: readOnly || disk.isWriteProtected,
-                    chapUsername: authentication?.username,
-                    isid: identity.isid(targetName: disk.targetName, lun: disk.lun),
-                    credentialID: authentication?.credentialID,
-                    targetCHAPUsername: authentication?.targetUsername,
-                    portalGroupTag: address.portalGroupTag,
-                    settingsBinding: document?.servers.contains(server) == true
-                        ? try server.connectionSettingsBinding : nil)
-                connected = try await coordinator.connect(descriptor)
+                let descriptor = try server.connectionDescriptor(
+                    initiator: identity, address: address, targetName: disk.targetName,
+                    lun: disk.lun, readOnly: readOnly || disk.isWriteProtected,
+                    authentication: authentication,
+                    bindSettings: document?.servers.contains(server) == true)
+                #if KURAZUNA_NATIVE_SCSI
+                    if useNative {
+                        do {
+                            connected = try await coordinator.connectNative(descriptor) {
+                                [credentials] connection in
+                                #if KURAZUNA_NATIVE_WRITE_TEST
+                                    try await NativeAppWriteFixture.open(
+                                        connection, credentials: credentials)
+                                #else
+                                    try await NativeSCSIAttachment.open(
+                                        for: connection, credentials: credentials)
+                                #endif
+                            }
+                        } catch AttachmentError.diskImagePresentationRequired
+                            where extensionState == .ready
+                        {
+                            try Task.checkCancellation()
+                            connected = try await coordinator.connect(descriptor)
+                        }
+                    } else {
+                        connected = try await coordinator.connect(descriptor)
+                    }
+                #else
+                    connected = try await coordinator.connect(descriptor)
+                #endif
             } catch {
                 attached = await coordinator.disks
                 applyRecoveryState(await coordinator.recoveryState)
@@ -1891,27 +2230,35 @@ final class AppModel {
             if issue == nil, !Task.isCancelled,
                 let mountIssue = connected.attachment?.volumeMountIssue
             {
-                issue = AppIssue(mountIssue)
+                issue = AppIssue(
+                    mountIssue,
+                    context: connected.descriptor.readOnly ? .mountingReadOnlyVolumes : .general)
             }
         }
     }
 
-    private func ejectionContext(for disk: AttachedDisk) -> AppIssue.Context {
-        .ejectingDisk(
-            name(of: disk),
-            connectionState: attached.first { $0.id == disk.id }?.connectionState
-                ?? disk.connectionState, id: disk.id)
+    /// `observed` is the state the disk was last seen in before the ejection began. A failed
+    /// ejection leaves the disk unverified, its state unknown; the state seen before still
+    /// says whether its connection had been interrupted.
+    private func ejectionContext(
+        for disk: AttachedDisk, observed: DiskConnectionState = .unknown
+    ) -> AppIssue.Context {
+        let current = attached.first { $0.id == disk.id }?.connectionState ?? disk.connectionState
+        return .ejectingDisk(
+            name(of: disk), connectionState: current == .unknown ? observed : current,
+            id: disk.id)
     }
 
     func eject(_ disk: AttachedDisk) {
         let removingConnectionInformation =
             attached.first { $0.id == disk.id }?.resourceCleanupError != nil
+        let observed = attached.first { $0.id == disk.id }?.connectionState ?? disk.connectionState
         perform(
             activity: removingConnectionInformation
                 ? String(localized: "Removing connection information…")
                 : String(localized: "Ejecting disk…"),
             context: .ejectingDisk(name(of: disk)),
-            failureContext: { [self] in ejectionContext(for: disk) },
+            failureContext: { [self] in ejectionContext(for: disk, observed: observed) },
             operation: { [self] in
                 guard let coordinator else { throw ProtocolError.invalidState }
                 do { try await coordinator.eject(disk.id) } catch {
@@ -1967,15 +2314,14 @@ final class AppModel {
         await refreshConnectionHealth()
     }
 
-    /// The confirmation explains a lost connection only when one was observed; a disk still
-    /// connected to its server, for example one in use, keeps the general warning.
     func forceEjectionMessage(_ request: ForceEjectionRequest) -> String {
-        request.reportsLostConnection
-            ? String(
-                localized:
-                    "The connection to the server was lost. Changes that haven’t been saved to the disk will be lost."
-            )
-            : String(localized: "Unsaved changes on this disk may be lost.")
+        guard request.reportsLostConnection else {
+            return String(localized: "Unsaved changes on this disk may be lost.")
+        }
+        return String(
+            localized:
+                "The disk is unavailable. If you force eject it, any unsaved changes will be lost."
+        )
     }
 
     /// The name in a force ejection's confirmation: the name the disk's row shows, unless
@@ -2115,6 +2461,7 @@ final class AppModel {
     func existingConnection(for disk: FoundDisk) -> AttachedDisk? {
         attached.first {
             $0.descriptor.targetName == disk.targetName && $0.descriptor.lun == disk.lun
+                && !(requiresReadOnlyRecovery && $0.isDetachedReservedImageWriter)
         }
     }
 
@@ -2264,6 +2611,15 @@ final class AppModel {
         }
         let configuration = try LoginConfiguration(
             initiatorName: identity.name, targetName: target?.name, credentials: chap)
+        if let target,
+            attached.contains(where: {
+                $0.descriptor.initiatorName == identity.name
+                    && $0.descriptor.targetName == target.name
+                    && $0.descriptor.isid == configuration.isid
+            })
+        {
+            throw ProtocolError.busy
+        }
         let cached = document?.permanentRedirects(for: server, targetName: target?.name) ?? []
         let id = UUID()
         let wait = LocalNetworkAccessWait { [weak self] in
@@ -2314,6 +2670,12 @@ final class AppModel {
         try await SessionConnector.connect(
             addresses: addresses, configuration: configuration, cachedRedirects: cachedRedirects,
             localNetworkAccessWait: localNetworkAccessWait)
+    }
+
+    // Capture this operation's task so a caller can await the same completion the UI observes.
+    // A later operation may start as soon as the model publishes its idle state.
+    func waitForCurrentOperation() async {
+        await work?.value
     }
 
     /// Runs one operation at a time. Unless `reportsFailure` is false, as for a check that

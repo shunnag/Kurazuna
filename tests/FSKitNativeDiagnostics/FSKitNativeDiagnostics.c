@@ -130,7 +130,7 @@ ISCSITestVolumeFeatures iscsi_test_volume_features(const char *path) {
     return result;
 }
 
-ISCSITestSyncMount iscsi_test_hfs_sync_mount(const char *volume, const char *device) {
+static ISCSITestSyncMount hfs_sync_mount(const char *path, const char *volume, const char *device) {
     ISCSITestSyncMount result = {0};
     struct statfs before = {0}, after = {0};
     struct stat directory = {0};
@@ -138,7 +138,7 @@ ISCSITestSyncMount iscsi_test_hfs_sync_mount(const char *volume, const char *dev
         result.error = EINVAL;
         return result;
     }
-    if (lstat(volume, &directory) != 0 || statfs(volume, &before) != 0) {
+    if (lstat(path, &directory) != 0 || statfs(path, &before) != 0) {
         result.error = errno;
         return result;
     }
@@ -162,10 +162,10 @@ ISCSITestSyncMount iscsi_test_hfs_sync_mount(const char *volume, const char *dev
     // are mutually exclusive. This never requests remounting a readonly volume RW.
     int flags = (int)(before.f_flags & ~MNT_ASYNC) | MNT_UPDATE | MNT_SYNCHRONOUS;
     result.syscallAttempted = 1;
-    if (mount("hfs", volume, flags, &arguments) != 0) {
+    if (mount("hfs", path, flags, &arguments) != 0) {
         result.error = errno;
     }
-    if (statfs(volume, &after) != 0) {
+    if (statfs(path, &after) != 0) {
         if (result.error == 0) {
             result.error = errno;
         }
@@ -179,6 +179,14 @@ ISCSITestSyncMount iscsi_test_hfs_sync_mount(const char *volume, const char *dev
         result.error = ENOTSUP;
     }
     return result;
+}
+
+ISCSITestSyncMount iscsi_test_hfs_sync_mount(const char *volume, const char *device) {
+    return hfs_sync_mount(volume, volume, device);
+}
+
+ISCSITestSyncMount iscsi_test_hfs_sync_mount_in_cwd(const char *volume, const char *device) {
+    return hfs_sync_mount(".", volume, device);
 }
 
 ISCSITestSyncMount iscsi_test_fskit_sync_mount(const char *volume, const char *source,

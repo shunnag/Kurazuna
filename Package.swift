@@ -3,7 +3,7 @@
 import Foundation
 import PackageDescription
 
-// The product supports macOS 27 or later on Apple silicon. The data-cache diagnostic
+// The product supports macOS 27.2.1 or later on Apple silicon. The data-cache diagnostic
 // remains an explicit opt-in; production keeps the OpenCloseOperations contract.
 let cacheDiagnostic = ProcessInfo.processInfo.environment["ISCSI_FSKIT_CACHE_DIAGNOSTIC"] == "1"
 let cacheDiagnosticSettings: [SwiftSetting] =
@@ -13,7 +13,7 @@ let ioDiagnosticSettings: [SwiftSetting] = ioDiagnostic ? [.define("ISCSI_IO_DIA
 
 let package = Package(
     name: "Kurazuna",
-    platforms: [.macOS("27.0")],
+    platforms: [.macOS("27.2.1")],
     products: [
         .library(name: "ISCSICore", targets: ["ISCSICore"]),
         .library(name: "ISCSINetwork", targets: ["ISCSINetwork"]),
@@ -28,10 +28,14 @@ let package = Package(
             name: "ISCSIControl", dependencies: ["ISCSICore", "ISCSINetwork"],
             path: "src/ISCSIControl"),
         .testTarget(
-            name: "ISCSICoreTests", dependencies: ["ISCSICore"], path: "tests/ISCSICoreTests"),
+            name: "ISCSICoreTests", dependencies: ["ISCSICore", "GPTMediaFixtures"],
+            path: "tests/ISCSICoreTests"),
+        .target(name: "GPTMediaFixtures", path: "tests/GPTMediaFixtures"),
         .testTarget(
             name: "ISCSINetworkTests",
-            dependencies: ["ISCSINetwork", "ISCSICore", "ISCSIFSBridge", "ISCSIPlatform"],
+            dependencies: [
+                "ISCSINetwork", "ISCSICore", "ISCSIFSBridge", "ISCSIPlatform", "GPTMediaFixtures",
+            ],
             path: "tests/ISCSINetworkTests", swiftSettings: cacheDiagnosticSettings),
         .executableTarget(
             name: "TCPTransportObservationProbe", dependencies: ["ISCSICore", "ISCSINetwork"],
@@ -54,14 +58,15 @@ let package = Package(
             path: "tests/MemoryControlSupport"),
         .testTarget(
             name: "ISCSIFSBridgeTests",
-            dependencies: ["ISCSIFSBridge", "ISCSIMemoryControlSupport"],
+            dependencies: ["ISCSIFSBridge", "ISCSIMemoryControlSupport", "GPTMediaFixtures"],
             path: "tests/ISCSIFSBridgeTests", swiftSettings: cacheDiagnosticSettings),
         .systemLibrary(name: "ISCSIPlatformNative", path: "src/ISCSIPlatformNative"),
         .target(
             name: "ISCSIPlatform", dependencies: ["ISCSICore", "ISCSIPlatformNative"],
             path: "src/ISCSIPlatform"),
         .testTarget(
-            name: "ISCSIPlatformTests", dependencies: ["ISCSIPlatform", "FSKitNativeDiagnostics"],
+            name: "ISCSIPlatformTests",
+            dependencies: ["ISCSIPlatform", "FSKitNativeDiagnostics", "GPTMediaFixtures"],
             path: "tests/ISCSIPlatformTests"),
         .target(
             name: "ISCSIAppModel", dependencies: ["ISCSICore", "ISCSINetwork", "ISCSIPlatform"],

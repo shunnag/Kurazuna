@@ -9,12 +9,15 @@
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+    <key>KurazunaMountCycleVersion</key><string>$(KURAZUNA_MOUNT_CYCLE_VERSION)</string>
     <key>LSMinimumSystemVersion</key><string>$(MACOSX_DEPLOYMENT_TARGET)</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>NSHumanReadableCopyright</key><string>$(ISCSI_COPYRIGHT)</string>
     <key>ISCSIApplicationEdition</key><string>$(ISCSI_APPLICATION_EDITION)</string>
     <key>ISCSIUsesBlockResources</key><true/>
+    <key>KurazunaSCSIControllerIdentifier</key><string>$(KURAZUNA_DRIVER_IDENTIFIER)</string>
     <key>ISCSISharedKeychainAccessGroup</key><string>$(TeamIdentifierPrefix)$(ISCSI_BUNDLE_IDENTIFIER_BASE).shared</string>
+    <key>NSSystemExtensionUsageDescription</key><string>Kurazuna uses a SCSI driver to connect disks with 4096-byte logical sectors.</string>
     <key>NSLocalNetworkUsageDescription</key><string>Kurazuna connects to storage servers on your network so you can use their disks on this Mac.</string>
     <key>SUFeedURL</key><string>https://raw.githubusercontent.com/shunnag/Kurazuna/main/appcast.xml</string>
     <key>SUPublicEDKey</key><string>lQWR6vCHfOx7DKARBt8Mu/A93Yg9EHP1IbefwKMFnSc=</string>

@@ -486,7 +486,7 @@ func ownedReservationReleasePublicationUncertaintyRetainsOrphan(
     let session = try ISCSISession(
         transport: transport, configuration: configuration(normal: true),
         commandTimeout: .milliseconds(100))
-    try await session.login()
+    try await session.login(timeout: .seconds(30))
     let control = try SCSIReservationControl(action: .register, key: 0, newKey: 77)
     await #expect(throws: ProtocolError.invalidState) {
         try await session.execute(control.command, lun: LogicalUnit(1), output: control.parameters)

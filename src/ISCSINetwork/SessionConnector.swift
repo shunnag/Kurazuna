@@ -25,6 +25,17 @@ public struct SessionConnection: Sendable {
 
 /// Follows login redirects only. A ready session is never reconnected or replayed here.
 public enum SessionConnector {
+    /// Open only this portal. A fixture or pinned endpoint must not follow a target-supplied redirect.
+    public static func connectDirectly(
+        portal: Portal, configuration: LoginConfiguration, timeout: Duration
+    ) async throws -> ISCSISession {
+        try await connect(
+            portal: portal, configuration: configuration, timeout: timeout,
+            maximumRedirects: 0, maximumAttempts: 1, clock: .continuous,
+            factory: { try TCPTransport(portal: $0, timeout: $1, waitForConnectivity: false) }
+        ).session
+    }
+
     public static func connect(
         portal: Portal, configuration: LoginConfiguration, timeout: Duration = .seconds(45),
         cachedRedirects: [PermanentPortalRedirect] = [],
@@ -261,8 +272,16 @@ private actor RedirectingLogin {
                 try validate()
                 let adjustedDeadline = attemptDeadline.advanced(
                     by: localNetworkAccessWait?.additionalTime(since: initialWait) ?? .zero)
-                let loginBudget = min(
-                    Duration.seconds(30), clock.now.duration(to: adjustedDeadline))
+                // While recovery has a write unanswered, the target may hold the final Login
+                // Response until the old session's tasks end, and a login left unanswered is
+                // never followed by another (below): it may use the whole deadline, the end of
+                // the recovery window. The connection itself keeps its short timeout above.
+                let settling = LoginExchangeRecord.current != nil
+                let loginBudget =
+                    settling
+                    ? min(
+                        SessionRecovery.longestSettlementLogin, clock.now.duration(to: deadline()))
+                    : min(Duration.seconds(30), clock.now.duration(to: adjustedDeadline))
                 guard loginBudget > .zero else { throw ProtocolError.timedOut }
                 try await session.login(timeout: loginBudget)
                 try validate()
@@ -300,6 +319,11 @@ private actor RedirectingLogin {
                     }
                 } else {
                     if error is CancellationError { throw error }
+                    // While recovery has a write unanswered, a Login request left without its
+                    // final response is not followed by another login with the same ISID in this
+                    // attempt, even one whose connection the target closed: recovery decides
+                    // whether to log in again, after its backoff.
+                    if LoginExchangeRecord.current?.leftUnanswered == true { throw error }
                     if let protocolError = error as? ProtocolError {
                         switch protocolError {
                         case .connectionClosed, .timedOut: break

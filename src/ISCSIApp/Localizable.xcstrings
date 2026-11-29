@@ -1,6 +1,347 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Kurazuna is keeping write access blocked because it couldn’t confirm that a previous disk image connection ended safely. Before recovering files, ask the storage administrator to block new writes from all computers and confirm that earlier writes have finished.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以前のディスクイメージ接続が安全に終了したことを確認できないため、Kurazunaは書き込みを停止しています。ファイルを復旧する前に、ストレージ管理者に、すべてのコンピュータからの新しい書き込みを停止し、それまでの書き込みが完了したことを確認するよう依頼してください。"
+          }
+        }
+      }
+    },
+    "Kurazuna has an unfinished writable disk image connection on this Mac.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このMacには、書き込みの完了を確認できていないKurazunaのディスクイメージ接続があります。"
+          }
+        }
+      }
+    },
+    "A writable Kurazuna disk image is mounted on this Mac.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このMacには、書き込み可能なKurazunaのディスクイメージがマウントされています。"
+          }
+        }
+      }
+    },
+    "Eject writable disks in Kurazuna before connecting this disk for writing. You can connect read-only in the meantime.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このディスクに書き込みたい場合は、先にKurazunaで書き込み可能なディスクを取り出してください。読み出し専用であれば、そのまま接続できます。"
+          }
+        }
+      }
+    },
+    "You can connect read-only to view and copy files.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルの表示やコピーは、読み出し専用で接続すると行えます。"
+          }
+        }
+      }
+    },
+    "Kurazuna couldn’t reserve write access on this Mac.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このMacでディスクへの書き込みに必要な情報を保存できませんでした。"
+          }
+        }
+      }
+    },
+    "You can connect read-only to view and copy files. Ask your Mac administrator to check the Shared folder in /Users.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルの表示やコピーは、読み出し専用で接続すると行えます。このMacの管理者に、/Users 内の「共有」フォルダを確認するよう依頼してください。"
+          }
+        }
+      }
+    },
+    "Kurazuna is using write access to LUN %@ of %@ at %@.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kurazunaは、%3$@ の %2$@ にある LUN %1$@ を読み書き用に使用しています。"
+          }
+        }
+      }
+    },
+    "Kurazuna couldn’t confirm that the connection ended cleanly. Before recovering files, ask the storage administrator to block new writes from all computers and confirm that the storage device has finished all earlier writes. You can connect read-only to inspect the disk.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接続が正常に終了したことを確認できませんでした。ファイルを復旧する前に、すべてのコンピュータからの新たな書き込みを止め、ストレージ装置がそれまでの書き込みをすべて完了したことを確認するよう、ストレージ管理者に依頼してください。ディスクの内容は読み出し専用で確認できます。"
+          }
+        }
+      }
+    },
+    "To use another disk for writing, eject this disk in Kurazuna and wait for ejection to finish. You can connect read-only in the meantime.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "別のディスクに書き込むには、Kurazunaでこのディスクを取り出し、取り出しが完了するまでお待ちください。読み出し専用であれば、今すぐ接続できます。"
+          }
+        }
+      }
+    },
+    "Earlier writable connection: LUN %@ of %@ at %@.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先に読み書き用に接続したディスクは、%3$@ の %2$@ にある LUN %1$@ です。"
+          }
+        }
+      }
+    },
+    "If the disk is still connected, eject it normally. After an interruption, ask the storage administrator to block new writes from all computers and confirm that the storage device has finished all earlier writes before recovering files. You can connect read-only to inspect the disk.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ディスクがまだ接続されている場合は、通常の方法で取り出してください。接続が中断した場合は、ファイルを復旧する前に、すべてのコンピュータからの新たな書き込みを止め、ストレージ装置がそれまでの書き込みをすべて完了したことを確認するよう、ストレージ管理者に依頼してください。ディスクの内容は読み出し専用で確認できます。"
+          }
+        }
+      }
+    },
+    "Kurazuna couldn’t read the last writable connection.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先に読み書き用に接続したディスクの情報を読み込めませんでした。"
+          }
+        }
+      }
+    },
+    "An earlier writable disk is still in use or its last write could not be confirmed.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "先に読み書き用に接続したディスクが使用中か、最後の書き込みの完了を確認できませんでした。"
+          }
+        }
+      }
+    },
+    "macOS couldn’t enable the driver and still lists multiple earlier versions. Eject your connected disks, restart your Mac, then try enabling the driver again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ドライバを有効にできませんでした。以前のバージョンが複数登録されています。接続中のディスクを取り出してMacを再起動してから、もう一度ドライバを有効にしてください。"
+          }
+        }
+      }
+    },
+    "An earlier version of the driver is still running. If it stays active, eject your connected disks and restart your Mac.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以前のバージョンのドライバが動作中です。この状態が続く場合は、接続中のディスクを取り出してからMacを再起動してください。"
+          }
+        }
+      }
+    },
+    "4Kn Disk Driver": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "4Knディスク用ドライバ"
+          }
+        }
+      }
+    },
+    "Check the 4Kn Disk Driver": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "4Knディスク用ドライバを確認してください"
+          }
+        }
+      }
+    },
+    "Open Kurazuna Settings and check the 4Kn disk driver. When the driver is running, choose Check Connections from the Server menu.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kurazunaの設定を開き、4Knディスク用ドライバの状態を確認してください。ドライバが動作中になったら、「サーバ」メニューから「接続を確認」を選んでください。"
+          }
+        }
+      }
+    },
+    "Enable Driver…": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ドライバを有効にする…"
+          }
+        }
+      }
+    },
+    "Checking driver status…": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ドライバの状態を確認中…"
+          }
+        }
+      }
+    },
+    "Enabling driver…": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ドライバを有効にしています…"
+          }
+        }
+      }
+    },
+    "In System Settings > General > Login Items & Extensions, click By Category, open Driver Extensions, then turn on %@.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "システム設定の「一般」＞「ログイン項目と機能拡張」で「カテゴリ別」をクリックし、「ドライバ機能拡張」を開いて「%@」をオンにしてください。"
+          }
+        }
+      }
+    },
+    "Restart your Mac to finish enabling the driver.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ドライバの有効化を完了するには、Macを再起動してください。"
+          }
+        }
+      }
+    },
+    "Waiting for the enabled driver to start…": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有効にしたドライバの起動を待っています…"
+          }
+        }
+      }
+    },
+    "The driver is running, but this copy of Kurazuna lacks permission to connect to it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ドライバは動作していますが、このKurazunaにはドライバに接続する権限がありません。"
+          }
+        }
+      }
+    },
+    "The driver is running, but Kurazuna couldn’t connect to it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ドライバは動作していますが、Kurazunaはドライバに接続できませんでした。"
+          }
+        }
+      }
+    },
+    "Driver is running.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ドライバは動作中です。"
+          }
+        }
+      }
+    },
+    "The Partition Map Couldn’t Be Verified": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パーティションマップを検証できませんでした"
+          }
+        }
+      }
+    },
+    "Check the disk’s GUID partition table on the iSCSI server.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iSCSIサーバでディスクのGUIDパーティションマップを確認してください。"
+          }
+        }
+      }
+    },
+    "Kurazuna couldn’t verify the disk’s partition map for writing. Connect read-only to inspect the disk in Disk Utility.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ディスクのパーティションマップを検証できないため、書き込めません。読み出し専用で接続すると、ディスクユーティリティでディスクを確認できます。"
+          }
+        }
+      }
+    },
     "macOS has registered another copy of %@. Eject connected disks and quit any other copy, then click Use This Copy to switch the registration to the app you opened.": {
       "extractionState": "manual",
       "localizations": {
@@ -294,6 +635,17 @@
           "stringUnit": {
             "state": "translated",
             "value": "ディスクから、以前の操作に関するエラーが報告されました。変更内容が保存されていない可能性があります。サーバでディスクの状態を確認してから、接続し直してください。"
+          }
+        }
+      }
+    },
+    "The server reports that this disk is write-protected. Connect read-only to view and copy files.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サーバでは、このディスクへの書き込みが禁止されています。ファイルを表示したりコピーしたりするには、読み出し専用で接続してください。"
           }
         }
       }
@@ -1090,6 +1442,28 @@
         }
       }
     },
+    "Quit Without Ejecting?": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ディスクを取り出さずに終了しますか？"
+          }
+        }
+      }
+    },
+    "Read-only disks stay connected when you quit. To disconnect them first, click Cancel and eject them. Write access remains blocked.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "終了しても、読み出し専用のディスクは接続されたままです。先に接続を解除するには、“キャンセル”をクリックしてディスクを取り出してください。書き込みは引き続きブロックされます。"
+          }
+        }
+      }
+    },
     "Quit": {
       "extractionState": "manual",
       "localizations": {
@@ -1152,6 +1526,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "接続状況を確認できません"
+          }
+        }
+      }
+    },
+    "%@, connection interrupted": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@、接続が中断されました"
+          }
+        }
+      }
+    },
+    "A file you were saving may be empty or contain only some of your changes. Save a copy of any open files to another disk before ejecting this one.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存中だったファイルは、空のままか、変更の一部だけが保存されている可能性があります。このディスクを取り出す前に、開いているファイルのコピーを別のディスクに保存してください。"
           }
         }
       }
@@ -1596,6 +1992,17 @@
         }
       }
     },
+    "No volumes are mounted on this disk.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このディスクには、マウントされているボリュームがありません。"
+          }
+        }
+      }
+    },
     "No volumes are mounted on this disk. To use a new disk with this Mac, initialize it in Disk Utility.": {
       "extractionState": "manual",
       "localizations": {
@@ -1946,6 +2353,17 @@
         }
       }
     },
+    "The disk is connected read-only. Ask your storage administrator for a copy of the disk to recover files from an unmounted volume.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ディスクは読み出し専用で接続されています。マウントできなかったボリュームからファイルを復旧するには、ストレージ管理者にディスクのコピーを依頼してください。"
+          }
+        }
+      }
+    },
     "Checking disk…": {
       "extractionState": "manual",
       "localizations": {
@@ -2001,13 +2419,13 @@
         }
       }
     },
-    "The connection to the server was lost. Changes that haven’t been saved to the disk will be lost.": {
+    "The disk is unavailable. If you force eject it, any unsaved changes will be lost.": {
       "extractionState": "manual",
       "localizations": {
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "サーバとの接続が切れました。ディスクに保存されていない変更内容は失われます。"
+            "value": "このディスクは使用できません。強制的に取り出すと、ディスクに保存されていない変更内容は失われます。"
           }
         }
       }
@@ -2285,6 +2703,50 @@
         }
       }
     },
+    "This disk uses 4K sectors and contains a Mac OS Extended volume. Kurazuna can write to 4K-sector disks only when every volume is APFS or ExFAT. You can connect read-only to view and copy files.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このディスクは4Kセクタを使用していて、Mac OS拡張ボリュームが含まれています。4Kセクタのディスクに書き込めるのは、すべてのボリュームがAPFSまたはexFATの場合のみです。読み出し専用で接続すると、ファイルを表示したりコピーしたりできます。"
+          }
+        }
+      }
+    },
+    "Kurazuna can write to 4K-sector disks only when they use a GUID partition map and every volume is APFS or ExFAT. You can connect read-only to view and copy files.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "4Kセクタのディスクに書き込めるのは、GUIDパーティションマップを使用していて、すべてのボリュームがAPFSまたはexFATの場合のみです。読み出し専用で接続すると、ファイルを表示したりコピーしたりできます。"
+          }
+        }
+      }
+    },
+    "This disk uses 4K sectors and contains a Mac OS Extended volume. Kurazuna can write to 4K-sector disks only when every volume is APFS or ExFAT. To view and copy files, choose Connect Read-Only from the Connect menu.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このディスクは4Kセクタを使用していて、Mac OS拡張ボリュームが含まれています。4Kセクタのディスクに書き込めるのは、すべてのボリュームがAPFSまたはexFATの場合のみです。ファイルを表示したりコピーしたりするには、“接続”メニューから“読み出し専用で接続”を選択してください。"
+          }
+        }
+      }
+    },
+    "Kurazuna can write to 4K-sector disks only when they use a GUID partition map and every volume is APFS or ExFAT. To view and copy files, choose Connect Read-Only from the Connect menu.": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "4Kセクタのディスクに書き込めるのは、GUIDパーティションマップを使用していて、すべてのボリュームがAPFSまたはexFATの場合のみです。ファイルを表示したりコピーしたりするには、“接続”メニューから“読み出し専用で接続”を選択してください。"
+          }
+        }
+      }
+    },
     "This connection can’t confirm when writes are complete. You can connect read-only to view and copy files.": {
       "extractionState": "manual",
       "localizations": {
@@ -2318,13 +2780,13 @@
         }
       }
     },
-    "Allow %@ to Connect Disks": {
+    "The %@ File System Extension Is Off": {
       "extractionState": "manual",
       "localizations": {
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@のディスク接続を許可"
+            "value": "%@のファイルシステム機能拡張はオフです"
           }
         }
       }

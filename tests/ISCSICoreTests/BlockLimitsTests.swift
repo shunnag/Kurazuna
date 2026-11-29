@@ -31,3 +31,24 @@ func blockLimitsPreserveUnreportedSmallAndLargeBlockCounts(_ limit: UInt32) thro
         #expect(throws: ProtocolError.self) { try SCSIBlockLimits(data: bad) }
     }
 }
+
+@Test func conditionalWriteEncodesOneComparisonAndOneReplacementPerBlock() throws {
+    let command = try SCSICommand.compareAndWrite(
+        lba: 0x0102_0304_0506_0708, blocks: 2, blockSize: 4096)
+    #expect(command.cdb == [0x89, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 2, 0, 0])
+    #expect(
+        command.transferLength == 16_384 && command.direction == .write
+            && command.requiresExactTransfer)
+    for (lba, blocks, size): (UInt64, UInt8, UInt32) in [
+        (0, 0, 4096), (.max, 2, 4096), (0, 1, 0), (0, 129, 4096),
+    ] {
+        #expect(throws: ProtocolError.self) {
+            try SCSICommand.compareAndWrite(lba: lba, blocks: blocks, blockSize: size)
+        }
+    }
+    for maximum: UInt8 in [0, 1, 128, 255] {
+        var page = blockLimitsPage(limit: 16)
+        page[5] = maximum
+        #expect(try SCSIBlockLimits(data: page).maximumCompareAndWriteBlocks == maximum)
+    }
+}

@@ -27,8 +27,18 @@ private func wakeNextAttempt(_ f: RecoveryFixture, after change: () -> Void) asy
     try await f.advanceToNextSleeper()
 }
 
-@Test func aDroppedReadWaitsForARevalidatedSessionThenRunsAgain() async throws {
-    let f = try await RecoveryFixture()
+private func recoveryBacking(blockSize: UInt32) -> RecoveryBacking {
+    let backing = RecoveryBacking()
+    backing.change {
+        $0.blockSize = blockSize
+        $0.lastBlock = UInt64(524_288 / blockSize - 1)
+    }
+    return backing
+}
+
+@Test(arguments: [UInt32(512), 4096])
+func aDroppedReadWaitsForARevalidatedSessionThenRunsAgain(_ blockSize: UInt32) async throws {
+    let f = try await RecoveryFixture(backing: recoveryBacking(blockSize: blockSize))
     let start = f.opcodes.count
     f.backing.arm(.drop, on: 0x28)
     let read = Task { try await f.disk.read(offset: 1024, length: 1024) }
@@ -41,7 +51,7 @@ private func wakeNextAttempt(_ f: RecoveryFixture, after change: () -> Void) asy
     #expect(await f.disk.connectionState() == .connected)
     #expect(f.backing.acceptedLogins == 2)
     // The interrupted READ, the opening's own queries on the new session, then the READ again.
-    #expect(Array(f.opcodes[start...]) == [0x28, 0x12, 0x9E, 0x5A, 0x12, 0x28])
+    #expect(Array(f.opcodes[start...]) == [0x28, 0x12, 0x9E, 0x5A, 0x12, 0x12, 0x28])
     await f.disk.close()
     #expect(await f.recovering.health() == .closed)
 }
@@ -73,7 +83,9 @@ private func aWriteSpanningARestartIsSentAgainAndFlushedWithinOneEpoch(_ point: 
     #expect(await f.recovering.epoch == 1)
     let issued = f.opcodes[start...]
     #expect(count(0x2A, in: issued) == (point == .dataOut ? 2 + 2 + 3 : 3 + 3))
-    #expect(count(0x35, in: issued) == (point == .dataOut ? 2 : 3))
+    // Each count includes the ordering barrier sent before anything else on the new session,
+    // since the interrupted WRITE or SYNCHRONIZE CACHE got no status.
+    #expect(count(0x35, in: issued) == (point == .dataOut ? 3 : 4))
     #expect(issued.last == 0x35)
     await volume.shutdown()
 }
@@ -91,7 +103,7 @@ private func aWriteSpanningARestartIsSentAgainAndFlushedWithinOneEpoch(_ point: 
     // The unit attention, the shared revalidation, the retried chunk, then the whole redo.
     #expect(
         Array(f.opcodes[start...]) == [
-            0x2A, 0x2A, 0x12, 0x9E, 0x5A, 0x12, 0x2A, 0x2A, 0x35, 0x2A, 0x2A, 0x2A, 0x35,
+            0x2A, 0x2A, 0x12, 0x9E, 0x5A, 0x12, 0x12, 0x2A, 0x2A, 0x35, 0x2A, 0x2A, 0x2A, 0x35,
         ])
     await volume.shutdown()
 }
@@ -223,6 +235,7 @@ private struct DeviceChange: Sendable, CustomStringConvertible {
         Self(
             description: "no logical unit name", apply: { $0.designator = nil },
             error: .deviceChanged),
+        Self(description: "removable media", apply: { $0.removable = true }, error: .deviceChanged),
         Self(description: "device type", apply: { $0.deviceType = 5 }, error: .deviceChanged),
         Self(
             description: "portal group", apply: { $0.portalGroupTag = 2 },
@@ -248,6 +261,248 @@ private func aDifferentDeviceAfterLoggingInAgainStopsTheDisk(_ change: DeviceCha
     }
     #expect(count(0x2A, in: f.opcodes) == 0)
     #expect(f.backing.connections.count == 2)
+    await f.disk.close()
+}
+
+private func removable4KnBacking() -> RecoveryBacking {
+    let backing = recoveryBacking(blockSize: 4096)
+    backing.change { $0.removable = true }
+    return backing
+}
+
+/// A 4096-byte LUN of the Disk.img route whose WRITE or SYNCHRONIZE CACHE loses its answer
+/// recovers as a 512-byte one does: the new session sends the ordering barrier before
+/// anything else, then the callback is sent again and flushed. Before the ordering barrier,
+/// such a LUN stopped instead.
+@Test(arguments: [UInt8(0x2A), 0x35])
+private func ordinary4KnWriteIsOrderedByTheBarrierWhenItsWriteOrFlushReplyIsLost(_ opcode: UInt8)
+    async throws
+{
+    let backing = recoveryBacking(blockSize: 4096)
+    let f = try await RecoveryFixture(backing: backing)
+    let volume = LUNImageVolume(disk: f.disk, identifier: UUID())
+    backing.arm(.drop, on: opcode)
+    let bytes = Data(0..<37)
+    var expected = backing.stableMedia
+    expected.replaceSubrange(4090..<(4090 + bytes.count), with: bytes)
+    let write = Task { try await volume.write(contents: bytes, to: volume.imageItem, at: 4090) }
+    try await f.waitForBlockedCommands()
+    #expect(await f.disk.connectionState() == .reconnecting)
+    try await f.releaseNextAttempt()
+    #expect(try await finished(write).get() == bytes.count)
+    let sent = backing.wire(on: 1)
+    let barrier = try #require(sent.firstIndex(of: "0x35 ORDERED"))
+    // Only the identification queries come before it, and only its GOOD releases the rest.
+    #expect(
+        sent[..<barrier].filter { !$0.contains("->") } == [
+            "login", "0x12", "0x9E", "0x5A", "0x12", "0x12",
+        ])
+    #expect(sent[barrier + 1] == "0x35 -> 0x0")
+    #expect(sent.last == "0x35 -> 0x0")
+    #expect(backing.stableMedia == expected)
+    #expect(await f.disk.connectionState() == .connected)
+    #expect(backing.connections.count == 2)
+    #expect(f.disk.coverage.isClean)
+    #expect(try await volume.write(contents: bytes, to: volume.imageItem, at: 12_288) == 37)
+    await volume.shutdown()
+}
+
+@Test private func ordinary4KnPartialWriteRecoversWhenOnlyItsPreReadWasLost() async throws {
+    let f = try await RecoveryFixture(backing: recoveryBacking(blockSize: 4096))
+    let volume = LUNImageVolume(disk: f.disk, identifier: UUID())
+    let patch = Data(0..<37)
+    var expected = f.backing.stableMedia
+    expected.replaceSubrange(4090..<(4090 + patch.count), with: patch)
+    f.backing.arm(.drop, on: 0x28)
+    let write = Task { try await volume.write(contents: patch, to: volume.imageItem, at: 4090) }
+    try await f.waitForBlockedCommands()
+    #expect(count(0x2A, in: f.opcodes) == 0)
+    try await f.releaseNextAttempt()
+    #expect(try await write.value == patch.count)
+    #expect(await f.disk.connectionState() == .connected)
+    #expect(f.backing.acceptedLogins == 2)
+    #expect(f.backing.stableMedia == expected)
+    await volume.shutdown()
+}
+
+@Test(arguments: [UInt8(0x28), 0x2A, 0x35])
+private func removableMediaAttentionStopsReadWriteAndFlush(_ opcode: UInt8) async throws {
+    let backing = removable4KnBacking()
+    let f = try await RecoveryFixture(backing: backing)
+    let original = Data(repeating: 0x11, count: 4096)
+    let replacement = Data(repeating: 0x55, count: 4096)
+    let payload = Data(repeating: 0xAB, count: 4096)
+    #expect(try await f.disk.read(offset: 0, length: 4096) == original)
+    try await f.disk.write(offset: 0, data: payload)
+    try await f.disk.synchronizeAtTarget()
+    #expect(backing.stableMedia.prefix(4096) == payload)
+    backing.write(replacement, at: 0)
+    backing.synchronize()
+    let start = f.opcodes.count
+    backing.arm(.status(2, key: 6, asc: 0x28), on: opcode)
+    await #expect(throws: ProtocolError.self) {
+        switch opcode {
+        case 0x28: _ = try await f.disk.read(offset: 0, length: 4096)
+        case 0x2A: try await f.disk.write(offset: 0, data: payload)
+        default: try await f.disk.synchronizeAtTarget()
+        }
+    }
+    #expect(await f.disk.connectionState() == .interrupted)
+    await #expect(throws: (any Error).self) { try await f.disk.read(offset: 0, length: 4096) }
+    await #expect(throws: (any Error).self) { try await f.disk.write(offset: 0, data: payload) }
+    await #expect(throws: (any Error).self) { try await f.disk.synchronizeAtTarget() }
+    #expect(Array(f.opcodes.dropFirst(start)) == [opcode])
+    #expect(backing.read(offset: 0, count: 4096) == replacement)
+    #expect(backing.stableMedia.prefix(4096) == replacement)
+    await f.disk.close()
+    let next = try await RecoveryFixture(backing: backing)
+    #expect(try await next.disk.read(offset: 0, length: 4096) == replacement)
+    await next.disk.close()
+}
+
+@Test func removableMediaAttentionOnTheFinalReadAttemptStopsTheNextCaller() async throws {
+    let f = try await RecoveryFixture(backing: removable4KnBacking())
+    let start = f.opcodes.count
+    f.backing.arm(.attentions([0x2F, 0x2F, 0x28], losingCache: false), on: 0x28)
+    await #expect(throws: ProtocolError.self) { try await f.disk.read(offset: 0, length: 4096) }
+    #expect(await f.disk.connectionState() == .interrupted)
+    await #expect(throws: (any Error).self) { try await f.disk.read(offset: 0, length: 4096) }
+    #expect(Array(f.opcodes.dropFirst(start)) == [0x28, 0x28, 0x28])
+    await f.disk.close()
+}
+
+@Test(arguments: [false, true])
+private func fixed4KnIdentityIsCheckedOnTheFinalReadAttempt(changed: Bool) async throws {
+    let backing = RecoveryBacking()
+    backing.change {
+        $0.blockSize = 4096
+        $0.lastBlock = 127
+    }
+    let f = try await RecoveryFixture(backing: backing)
+    let start = f.opcodes.count
+    if changed { backing.change { $0.designator = nil } }
+    backing.arm(.attentions([0x2F, 0x2F, 0x28], losingCache: false), on: 0x28)
+    await #expect(throws: ProtocolError.self) { try await f.disk.read(offset: 0, length: 4096) }
+    #expect(count(0x28, in: f.opcodes.dropFirst(start)) == 3)
+    #expect(await f.disk.connectionState() == (changed ? .interrupted : .connected))
+    if changed {
+        let afterRefusal = f.opcodes
+        await #expect(throws: (any Error).self) {
+            try await f.disk.write(offset: 0, data: Data(repeating: 0xAB, count: 4096))
+        }
+        #expect(f.opcodes == afterRefusal)
+    } else {
+        #expect(
+            try await f.disk.read(offset: 0, length: 4096) == Data(repeating: 0x11, count: 4096))
+    }
+    await f.disk.close()
+}
+
+@Test func cancellingIdentityRevalidationKeepsTheNextCallerOffTheDisk() async throws {
+    let f = try await RecoveryFixture()
+    f.backing.arm(.reset, on: 0x28)
+    f.backing.change { $0.notReady = true }
+    let read = Task { try await f.disk.read(offset: 0, length: 4096) }
+    try await recoveryPhase("identity revalidation backoff") {
+        f.time.hasSleeper(until: SessionRecovery.revalidationBackoff[0])
+    }
+    read.cancel()
+    #expect(failure(try await finished(read)) != nil)
+    #expect(await f.disk.connectionState() == .interrupted)
+    let refused = f.opcodes
+    f.backing.change { $0.notReady = false }
+    await #expect(throws: (any Error).self) { try await f.disk.read(offset: 0, length: 4096) }
+    #expect(f.opcodes == refused)
+    await f.disk.close()
+}
+
+@Test func removableMediaCannotBeReidentifiedAfterReconnect() async throws {
+    let backing = removable4KnBacking()
+    let f = try await RecoveryFixture(backing: backing)
+    let start = f.opcodes.count
+    backing.arm(.drop, on: 0x28)
+    let read = Task { try await f.disk.read(offset: 0, length: 4096) }
+    try await f.waitForBlockedCommands()
+    let replacement = Data(repeating: 0x55, count: 4096)
+    backing.write(replacement, at: 0)
+    backing.synchronize()
+    try await f.releaseNextAttempt()
+    #expect(
+        failure(try await finished(read)) as? SessionRecoveryError == .removableMediumUnconfirmed)
+    #expect(await f.disk.connectionState() == .interrupted)
+    await #expect(throws: (any Error).self) {
+        try await f.disk.write(offset: 0, data: Data(repeating: 0xAB, count: 4096))
+    }
+    #expect(count(0x28, in: f.opcodes.dropFirst(start)) == 1)
+    #expect(count(0x2A, in: f.opcodes.dropFirst(start)) == 0)
+    #expect(backing.read(offset: 0, count: 4096) == replacement)
+    await f.disk.close()
+}
+
+/// A 512-byte LUN reporting removable media, as with tgt `removable=1`, stops like a 4Kn one:
+/// the logical unit's name can't identify the medium now in the drive. This is a
+/// deliberate change since build 205, which logged in again and continued.
+private func removable512Backing() -> RecoveryBacking {
+    let backing = RecoveryBacking()
+    backing.change { $0.removable = true }
+    return backing
+}
+
+@Test(arguments: [false, true])
+private func aRemovable512DiskStopsWhenItReconnects(readOnly: Bool) async throws {
+    let backing = removable512Backing()
+    let f = try await RecoveryFixture(backing: backing)
+    let disk = readOnly ? RemoteDisk(connection: f.recovering, readOnly: true) : f.disk
+    let start = f.opcodes.count
+    backing.arm(.drop, on: 0x28)
+    let read = Task { try await disk.read(offset: 0, length: 512) }
+    try await f.waitForBlockedCommands()
+    let replacement = Data(repeating: 0x55, count: 512)
+    backing.write(replacement, at: 0)
+    backing.synchronize()
+    try await f.releaseNextAttempt()
+    #expect(
+        failure(try await finished(read)) as? SessionRecoveryError == .removableMediumUnconfirmed)
+    #expect(await disk.connectionState() == .interrupted)
+    await #expect(throws: (any Error).self) { try await disk.read(offset: 0, length: 512) }
+    await #expect(throws: (any Error).self) {
+        try await disk.write(offset: 0, data: Data(repeating: 0xAB, count: 512))
+    }
+    #expect(count(0x28, in: f.opcodes.dropFirst(start)) == 1)
+    #expect(count(0x2A, in: f.opcodes.dropFirst(start)) == 0)
+    #expect(backing.read(offset: 0, count: 512) == replacement)
+    await disk.close()
+}
+
+@Test(arguments: [UInt8(0x28), 0x2A, 0x35])
+private func removable512AttentionStopsReadWriteAndFlush(_ opcode: UInt8) async throws {
+    let backing = removable512Backing()
+    let f = try await RecoveryFixture(backing: backing)
+    let original = Data(repeating: 0x11, count: 512)
+    let replacement = Data(repeating: 0x55, count: 512)
+    let payload = Data(repeating: 0xAB, count: 512)
+    #expect(try await f.disk.read(offset: 0, length: 512) == original)
+    try await f.disk.write(offset: 0, data: payload)
+    try await f.disk.synchronizeAtTarget()
+    #expect(backing.stableMedia.prefix(512) == payload)
+    backing.write(replacement, at: 0)
+    backing.synchronize()
+    let start = f.opcodes.count
+    backing.arm(.status(2, key: 6, asc: 0x28), on: opcode)
+    await #expect(throws: ProtocolError.self) {
+        switch opcode {
+        case 0x28: _ = try await f.disk.read(offset: 0, length: 512)
+        case 0x2A: try await f.disk.write(offset: 0, data: payload)
+        default: try await f.disk.synchronizeAtTarget()
+        }
+    }
+    #expect(await f.disk.connectionState() == .interrupted)
+    await #expect(throws: (any Error).self) { try await f.disk.read(offset: 0, length: 512) }
+    await #expect(throws: (any Error).self) { try await f.disk.write(offset: 0, data: payload) }
+    await #expect(throws: (any Error).self) { try await f.disk.synchronizeAtTarget() }
+    #expect(Array(f.opcodes.dropFirst(start)) == [opcode])
+    #expect(backing.read(offset: 0, count: 512) == replacement)
+    #expect(backing.stableMedia.prefix(512) == replacement)
     await f.disk.close()
 }
 
@@ -868,7 +1123,7 @@ private func aStatusDeliveredWhileTheSessionEndsIsNeverSentAgain(_ deferred: Boo
     #expect(await f.recovering.epoch == 1)
     #expect(await f.disk.connectionState() == .connected)
     #expect(f.disk.mutationEvidence.incident == nil)
-    #expect(Array(f.opcodes[start...]) == [0x28, 0x12, 0x9E, 0x5A, 0x12, 0x28])
+    #expect(Array(f.opcodes[start...]) == [0x28, 0x12, 0x9E, 0x5A, 0x12, 0x12, 0x28])
     await f.disk.close()
 }
 
@@ -890,7 +1145,7 @@ private func aStatusDeliveredWhileTheSessionEndsIsNeverSentAgain(_ deferred: Boo
     #expect(try await finished(read).get() == original)
     #expect(await f.recovering.epoch == 1)
     #expect(await f.disk.connectionState() == .connected)
-    #expect(Array(f.opcodes[start...]) == [0x28, 0x12, 0x9E, 0x5A, 0x12, 0x28])
+    #expect(Array(f.opcodes[start...]) == [0x28, 0x12, 0x9E, 0x5A, 0x12, 0x12, 0x28])
     await f.disk.close()
 }
 
@@ -909,7 +1164,7 @@ private func aStatusDeliveredWhileTheSessionEndsIsNeverSentAgain(_ deferred: Boo
     try await f.releaseNextAttempt()
     #expect(try await finished(read).get() == original)
     #expect(await f.recovering.epoch == 1)
-    #expect(Array(f.opcodes[start...]) == [0x28, 0x28, 0x12, 0x9E, 0x5A, 0x12, 0x28])
+    #expect(Array(f.opcodes[start...]) == [0x28, 0x28, 0x12, 0x9E, 0x5A, 0x12, 0x12, 0x28])
     await f.disk.close()
 }
 
@@ -969,7 +1224,7 @@ private func aStatusDeliveredWhileTheSessionEndsIsNeverSentAgain(_ deferred: Boo
     #expect(await recovering.epoch == 1)
     #expect(await f.disk.connectionState() == .connected)
     #expect(f.disk.mutationEvidence.incident == nil)
-    #expect(Array(f.opcodes[start...]) == [0x28, 0x12, 0x9E, 0x5A, 0x12, 0x28])
+    #expect(Array(f.opcodes[start...]) == [0x28, 0x12, 0x9E, 0x5A, 0x12, 0x12, 0x28])
     await f.disk.close()
 }
 
@@ -1187,8 +1442,9 @@ private func abandoningWhileAskingAResetDeviceAgainStopsTheDiskAtOnce(_ how: Aba
     try await f.releaseNextAttempt()
     #expect(try await finished(write).get() == 2048)
     #expect(f.backing.stableMedia.prefix(2048) == payload)
-    // The reissued flush, the redone chunks and their own flush, all in the new epoch.
-    #expect(count(0x35, in: f.opcodes[start...]) == 3)
+    // The ordering barrier, the reissued flush, the redone chunks and their own flush, all in
+    // the new epoch.
+    #expect(count(0x35, in: f.opcodes[start...]) == 4)
     #expect(f.disk.coverage.isClean)
     let after = f.opcodes.count
     try await volume.synchronize(flags: .wait)
@@ -1354,10 +1610,10 @@ func anUnsupersededGenerationOfAnEarlierEpochHoldsTheDiskDirty(_ pastTheLimit: B
     #expect(failure(try await finished(write)) as? POSIXError == POSIXError(.EIO))
     #expect(await f.recovering.epoch == 1)
     // The first pass, the revalidation (whose first READ CAPACITY reports the reset), the
-    // reissued flush, and the redo's first READ.
+    // ordering barrier for the unanswered flush, the reissued flush, and the redo's first READ.
     #expect(
         Array(f.opcodes[issued...]) == [
-            0x28, 0x28, 0x2A, 0x2A, 0x35, 0x12, 0x9E, 0x9E, 0x5A, 0x12, 0x35, 0x28,
+            0x28, 0x28, 0x2A, 0x2A, 0x35, 0x12, 0x9E, 0x9E, 0x5A, 0x12, 0x12, 0x35, 0x35, 0x28,
         ])
     #expect(await f.disk.connectionState() == .interrupted)
     #expect(!f.disk.coverage.isClean)
@@ -1482,4 +1738,16 @@ private func aStoppedDiskWithNothingToFlushStillReportsItsError(_ latch: CleanLa
     f.time.advance(by: .seconds(600))
     #expect(await f.recovering.loginAttempts == 0)
     await volume.shutdown()
+}
+
+@Test func imageEjectionNeedsFreshTargetSuccessAndCoverageOfEveryWriteEpoch() async throws {
+    let f = try await RecoveryFixture()
+    let before = f.opcodes.count
+    try await f.disk.synchronizeForImageEjection()
+    #expect(Array(f.opcodes.dropFirst(before)) == [0x35])
+    let older = f.disk.coverage.beginMutation(epoch: 97)
+    f.disk.coverage.endMutation(older)
+    await #expect(throws: POSIXError(.EIO)) { try await f.disk.synchronizeForImageEjection() }
+    #expect(Array(f.opcodes.dropFirst(before)) == [0x35, 0x35])
+    await f.disk.close()
 }

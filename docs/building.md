@@ -1,6 +1,6 @@
 # Building and testing
 
-Use an Apple silicon Mac running macOS 27 or later, Xcode with the macOS 27 SDK, XcodeGen 2.44 or later, and Python 3. Select your Xcode installation with `DEVELOPER_DIR` if needed.
+Use an Apple silicon Mac running macOS 27.2.1 or later, Xcode with the macOS 27 SDK, XcodeGen 2.44 or later, and Python 3. Select your Xcode installation with `DEVELOPER_DIR` if needed.
 
 ```sh
 make build
@@ -27,11 +27,11 @@ To test recovery after a five-minute outage, run `make build-release-probe`, the
 
 The Release app uses Sparkle 2.10.1. Both the update ZIP and `appcast.xml` are signed with the app’s Ed25519 key. The official Sparkle and third-party notices ship in `config/Sparkle-LICENSE.txt`. For a fork, change the feed URL, public key and release destination before distribution, and create your own Keychain signing identity using Sparkle’s `generate_keys`.
 
-For Kurazuna releases, increment `CURRENT_PROJECT_VERSION`, archive and notarize the app with Developer ID, staple the ticket, and create the ZIP with `ditto -c -k --sequesterRsrc --keepParent Kurazuna.app <archive.zip>`. Use the tools from the pinned Sparkle distribution on the signing Mac. For example, to sign beta 1:
+For Kurazuna releases, increment `CURRENT_PROJECT_VERSION`, archive and notarize the app with Developer ID, staple the ticket, and create the ZIP with `ditto -c -k --sequesterRsrc --keepParent Kurazuna.app <archive.zip>`. Use the tools from the pinned Sparkle distribution on the signing Mac. For example, to sign beta 2:
 
 ```sh
-python3 scripts/make-appcast.py Kurazuna-1.0-beta.1.zip \
-  --tag v1.0-beta.1 --display-version '1.0 beta 1' --tools /path/to/Sparkle/bin
+python3 scripts/make-appcast.py Kurazuna-1.0-beta.2.zip \
+  --tag v1.0-beta.2 --display-version '1.0 beta 2' --tools /path/to/Sparkle/bin
 ```
 
 The script reads the public key and build from the archived app, checks its extension, signs and verifies the ZIP, then signs and verifies the feed. Upload the ZIP to the specified GitHub release before publishing the generated `appcast.xml` on `main`. Future releases should use new build numbers and versioned asset URLs.

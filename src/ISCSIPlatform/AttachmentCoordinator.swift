@@ -6,6 +6,8 @@ import Synchronization
 /// persisted device names are intentionally absent from the journal.
 public actor AttachmentCoordinator {
     private let backend: any AttachmentBackend
+    private let nativeController: (any NativePublicationObserving)?
+    private var nativeSessions: [UUID: any NativeAttachmentSession] = [:]
     private let journal: any AttachmentJournal
     private var records: [UUID: AttachedDisk]
     private var busyKeys: Set<String> = []
@@ -24,10 +26,12 @@ public actor AttachmentCoordinator {
 
     public init(
         backend: any AttachmentBackend, journal: any AttachmentJournal = MemoryAttachmentJournal(),
+        nativeController: (any NativePublicationObserving)? = NativeSCSIController(),
         now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) throws {
         self.backend = backend
         self.journal = journal
+        self.nativeController = nativeController
         self.now = now
         let entries: [AttachmentJournalEntry]
         do { entries = try journal.load() } catch { throw AttachmentError.journalUnreadable }
@@ -70,11 +74,29 @@ public actor AttachmentCoordinator {
             pending.allSatisfy({
                 $0.resourceCleanupError != nil && $0.phase == .unmountingBridge
                     && $0.attachment == nil
-            }), Set(records.values.map { identity($0.descriptor) }).count == records.count
+            }), conflictingConnections.isEmpty
         else {
             return .needsInspection
         }
-        return .resourceCleanupPending
+        return pending.allSatisfy(\.isDetachedReservedImageWriter)
+            ? .retainedImageWriteReservation : .resourceCleanupPending
+    }
+
+    /// An absent writer's reservation can outlive its mount. A verified read-only attachment
+    /// may share that target/LUN while using its own mount and initiator session.
+    private var conflictingConnections: [[AttachedDisk]] {
+        Dictionary(grouping: records.values, by: { identity($0.descriptor) }).values.filter {
+            group in
+            guard group.count > 1 else { return false }
+            guard group.count == 2,
+                let writer = group.first(where: \.isDetachedReservedImageWriter),
+                let reader = group.first(where: { $0.descriptor.readOnly }),
+                !reader.verificationFailed, reader.phase == .connected, reader.attachment != nil,
+                reader.retainedWriterID == writer.id,
+                reader.descriptor.isid != writer.descriptor.isid
+            else { return true }
+            return false
+        }
     }
 
     public func restore() async throws {
@@ -100,7 +122,9 @@ public actor AttachmentCoordinator {
         }
         for entry in entries {
             if var known = records[entry.id] {
-                guard known.descriptor == entry.descriptor, known.bridgeURL == entry.bridgeURL
+                guard known.descriptor == entry.descriptor, known.bridgeURL == entry.bridgeURL,
+                    known.nativeControllerIdentifier == entry.nativeControllerIdentifier,
+                    known.retainedWriterID == entry.retainedWriterID
                 else {
                     throw AttachmentError.ownershipUnverified
                 }
@@ -114,6 +138,17 @@ public actor AttachmentCoordinator {
         for id in records.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
             guard var record = records[id] else { continue }
             do {
+                if record.nativeControllerIdentifier != nil {
+                    if let session = nativeSessions[id],
+                        try nativeController?.publicationIsAbsent(for: id) == false
+                    {
+                        let observed = try await inspectNative(session, record: record)
+                        try checkpoint(observed)
+                    } else {
+                        try forgetReleasedNative(record)
+                    }
+                    continue
+                }
                 let inspection = try await backend.inspectBridge(
                     record.descriptor, at: record.bridgeURL)
                 switch inspection.ownership {
@@ -146,8 +181,7 @@ public actor AttachmentCoordinator {
         }
         // Older records may contain the same logical disk under different portal addresses.
         // Keep every mount for explicit ejection; do not silently pick one or reconnect it.
-        let duplicates = Dictionary(grouping: records.values, by: { identity($0.descriptor) })
-            .values.filter { $0.count > 1 }
+        let duplicates = conflictingConnections
         for group in duplicates {
             for record in group {
                 records[record.id]?.verificationFailed = true
@@ -159,7 +193,9 @@ public actor AttachmentCoordinator {
         }
         do {
             untrackedBridgeURLs = try await backend.untrackedBridges(
-                excluding: records.values.map(\.bridgeURL))
+                excluding: records.values.compactMap {
+                    $0.nativeControllerIdentifier == nil ? $0.bridgeURL : nil
+                })
             inventoryVerified = true
             if !untrackedBridgeURLs.isEmpty, firstError == nil {
                 firstError = AttachmentError.ownershipUnverified
@@ -172,42 +208,224 @@ public actor AttachmentCoordinator {
         journalUnavailable = false
     }
 
-    public func connect(_ descriptor: ConnectionDescriptor) async throws -> AttachedDisk {
-        guard recoveryReady else {
-            throw AttachmentError.recoveryRequired
+    private func isRecoveryRead(_ descriptor: ConnectionDescriptor) throws -> Bool {
+        switch recoveryState {
+        case .ready: return false
+        case .retainedImageWriteReservation where descriptor.readOnly && descriptor.mountID == nil:
+            return true
+        default: throw AttachmentError.recoveryRequired
         }
+    }
+
+    private func reserve(_ descriptor: ConnectionDescriptor, id: UUID) throws -> String {
+        let recoveryRead = try isRecoveryRead(descriptor)
         guard records.count + preparingConnections.count < 128 else {
             throw ProtocolError.limitExceeded("connected disks")
         }
         let key = identity(descriptor)
-        guard !busyKeys.contains(key),
-            !records.values.contains(where: { identity($0.descriptor) == key })
-        else {
-            throw AttachmentError.alreadyConnected
-        }
+        guard records[id] == nil, !preparingConnections.contains(id), !busyKeys.contains(key),
+            !records.values.contains(where: {
+                identity($0.descriptor) == key
+                    && !(recoveryRead && $0.isDetachedReservedImageWriter)
+            })
+        else { throw AttachmentError.alreadyConnected }
         busyKeys.insert(key)
-        defer { busyKeys.remove(key) }
-        let id = UUID()
         preparingConnections.insert(id)
-        defer { preparingConnections.remove(id) }
-        let descriptor = try descriptor.assigningMountID(id)
+        return key
+    }
+
+    private func recordIntent(
+        _ request: ConnectionDescriptor, id: UUID, nativeControllerIdentifier: String? = nil,
+        allowRecoveryRead: Bool = true
+    ) async throws -> AttachedDisk {
+        // Reserve the namespace even when this connection never mounts an FSKit bridge there.
         let bridge = try await backend.bridgeURL(for: id)
         try Task.checkCancellation()
-        // Another operation may have failed to save while this preparation was suspended.
-        guard recoveryReady else { throw AttachmentError.recoveryRequired }
+        let recoveryRead = try isRecoveryRead(request)
+        guard !recoveryRead || allowRecoveryRead else { throw AttachmentError.recoveryRequired }
+        let descriptor = try request.assigningMountID(
+            id, independentSession: nativeControllerIdentifier != nil || recoveryRead)
+        if recoveryRead {
+            // Serving even a different LUN can reinstate a session at this target. Compare
+            // the actual login identifier before persisting intent or calling the backend.
+            guard
+                !records.values.contains(where: {
+                    $0.descriptor.initiatorName == descriptor.initiatorName
+                        && $0.descriptor.targetName == descriptor.targetName
+                        && $0.descriptor.isid == descriptor.isid
+                })
+            else { throw AttachmentError.alreadyConnected }
+        }
+        let retainedWriter =
+            recoveryRead
+            ? records.values.first {
+                $0.isDetachedReservedImageWriter && identity($0.descriptor) == identity(descriptor)
+            }
+            : nil
         let entry = try AttachmentJournalEntry(
-            id: id, descriptor: descriptor, bridgeURL: bridge, phase: .mountingBridge)
+            id: id, descriptor: descriptor, bridgeURL: bridge,
+            phase: nativeControllerIdentifier == nil ? .mountingBridge : .nativePublication,
+            nativeControllerIdentifier: nativeControllerIdentifier,
+            retainedWriterID: retainedWriter?.id)
         var record = AttachedDisk(entry: entry)
         record.verificationFailed = false
         try checkpoint(record)
-        preparingConnections.remove(id)  // The durable record now occupies the reserved slot.
+        preparingConnections.remove(id)
+        return record
+    }
+
+    /// The owning operation must close its UserClient before returning. Recovery
+    /// in another process can observe this UUID but cannot stop its former owner.
+    public func withNativePublication<Value: Sendable>(
+        for descriptor: ConnectionDescriptor,
+        operation: @Sendable (ConnectionDescriptor) async throws -> Value
+    ) async throws -> Value {
+        guard let nativeController else { throw AttachmentError.ownershipUnverified }
+        guard recoveryReady else { throw AttachmentError.recoveryRequired }
+        let id = descriptor.mountID ?? UUID()
+        let key = try reserve(descriptor, id: id)
+        defer {
+            busyKeys.remove(key)
+            preparingConnections.remove(id)
+        }
+        guard try nativeController.publicationIsAbsent(for: id) else {
+            throw AttachmentError.alreadyConnected
+        }
+        let record = try await recordIntent(
+            descriptor, id: id, nativeControllerIdentifier: nativeController.identifier,
+            allowRecoveryRead: false)
+        let value: Value
+        do {
+            try Task.checkCancellation()
+            value = try await operation(record.descriptor)
+        } catch {
+            // Preserve the operation's error even if the driver also needs recovery.
+            try? await finishNativePublication(record)
+            throw error
+        }
+        try await finishNativePublication(record)
+        return value
+    }
+
+    private func forgetReleasedNative(_ record: AttachedDisk) throws {
+        guard let nativeController, nativeController.identifier == record.nativeControllerIdentifier
+        else { throw AttachmentError.ownershipUnverified }
+        guard try nativeController.publicationIsAbsent(for: record.id) else {
+            throw AttachmentError.recoveryRequired
+        }
+        try remove(record.id)
+        nativeSessions[record.id] = nil
+    }
+
+    /// Retain the owner while the UI is idle. Only a verified release removes its intent.
+    public func connectNative(
+        _ descriptor: ConnectionDescriptor,
+        open: @Sendable (ConnectionDescriptor) async throws -> any NativeAttachmentSession
+    ) async throws -> AttachedDisk {
+        guard let nativeController else { throw AttachmentError.ownershipUnverified }
+        let id = descriptor.mountID ?? UUID()
+        let key = try reserve(descriptor, id: id)
+        defer {
+            busyKeys.remove(key)
+            preparingConnections.remove(id)
+        }
+        guard try nativeController.publicationIsAbsent(for: id) else {
+            throw AttachmentError.alreadyConnected
+        }
+        var record = try await recordIntent(
+            descriptor, id: id, nativeControllerIdentifier: nativeController.identifier)
+        let observed: AttachedDisk
+        do {
+            try Task.checkCancellation()
+            let session = try await open(record.descriptor)
+            nativeSessions[id] = session
+            record.ownsNativePublication = true
+            records[id] = record
+            try requireAvailableJournal()
+            try Task.checkCancellation()
+            observed = try await inspectNative(session, record: record)
+            try requireAvailableJournal()
+            try checkpoint(observed)
+        } catch {
+            if !journalUnavailable {
+                try? await Task.detached { try await self.disconnectRecord(id) }.value
+            }
+            throw error
+        }
+        // A disk can fail I/O as soon as macOS sees it. It is already published and
+        // verified, so leave its release to the user even though Connect reports failure.
+        guard observed.connectionState != .interrupted, observed.connectionState != .closed
+        else { throw AttachmentError.connectionInterrupted }
+        return observed
+    }
+
+    private func inspectNative(_ session: any NativeAttachmentSession, record: AttachedDisk)
+        async throws -> AttachedDisk
+    {
+        let inspection = try await session.inspection()
+        guard session.readOnly == record.descriptor.readOnly, inspection.ownership == .verified,
+            let attachment = inspection.attachment,
+            let route = inspection.connectionRoute
+        else { throw AttachmentError.ownershipUnverified }
+        try route.validate(for: record.descriptor)
+        if let old = record.attachment, old.device != attachment.device {
+            throw AttachmentError.imageIdentityChanged
+        }
+        var observed = record
+        observed.attachment = attachment
+        observe(inspection.connectionState, on: &observed)
+        observed.connectionRoute = verifiedRoute(inspection, descriptor: record.descriptor)
+        observed.phase = .connected
+        observed.verificationFailed = false
+        return observed
+    }
+
+    private func finishNativePublication(_ record: AttachedDisk) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        do {
+            while true {
+                try requireAvailableJournal()
+                do {
+                    try forgetReleasedNative(record)
+                    return
+                } catch AttachmentError.recoveryRequired where ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+            }
+        } catch {
+            recordFailure(record.id, error)
+            throw error
+        }
+    }
+
+    public func connect(_ descriptor: ConnectionDescriptor) async throws -> AttachedDisk {
+        let id = UUID()
+        let key = try reserve(descriptor, id: id)
+        defer {
+            busyKeys.remove(key)
+            preparingConnections.remove(id)
+        }
+        var record = try await recordIntent(descriptor, id: id)
+        let descriptor = record.descriptor
+        let bridge = record.bridgeURL
         do {
             try await backend.mountBridge(descriptor, at: bridge)
             try requireAvailableJournal()
             try Task.checkCancellation()
             record.phase = .attachingImage
             try checkpoint(record)
-            record.attachment = try await backend.attachImage(descriptor, at: bridge)
+            #if KURAZUNA_EXFAT_FILE_TEST || KURAZUNA_HFS_FILE_TEST
+                if PilotGPT.presentsDirectFile(descriptor) {
+                    guard let system = backend as? SystemAttachmentBackend else {
+                        throw AttachmentError.ownershipUnverified
+                    }
+                    try await system.verifyDirectFileVolume(descriptor, at: bridge)
+                    record.directFileVolumeURL = bridge
+                }
+            #endif
+            if record.directFileVolumeURL == nil {
+                record.attachment = try await backend.attachImage(descriptor, at: bridge)
+            }
             try requireAvailableJournal()
             try Task.checkCancellation()
             let inspection = try await backend.inspectBridge(descriptor, at: bridge)
@@ -263,7 +481,10 @@ public actor AttachmentCoordinator {
     }
 
     public func canPrepareForceEjection(_ id: UUID) -> Bool {
-        guard operationReady, var record = records[id], record.resourceCleanupError == nil,
+        guard operationReady, var record = records[id],
+            record.nativeControllerIdentifier == nil
+                || nativeSessions[id] is any NativeForceEjectingSession,
+            record.resourceCleanupError == nil,
             !record.forcedReleaseRefused
         else { return false }
         record.evaluateReconnecting(at: now())
@@ -299,15 +520,27 @@ public actor AttachmentCoordinator {
                 // Connected again since the offer, for example a server back before the click.
                 throw ConnectedAgain()
             }
-            let release = try await backend.forcedReleaseIdentity(
-                inspection.attachment, descriptor: record.descriptor,
-                bridgeURL: record.bridgeURL)
+            let release: ForcedReleaseIdentity
+            if let identifier = record.nativeControllerIdentifier {
+                guard let session = nativeSessions[id] as? any NativeForceEjectingSession else {
+                    throw AttachmentError.ownershipUnverified
+                }
+                let binding = try await session.releaseIdentity()
+                guard binding.controller == identifier, binding.connection == id,
+                    binding.medium.device == inspection.attachment?.device
+                else { throw AttachmentError.imageIdentityChanged }
+                release = ForcedReleaseIdentity(native: binding)
+            } else {
+                release = try await backend.forcedReleaseIdentity(
+                    inspection.attachment, descriptor: record.descriptor,
+                    bridgeURL: record.bridgeURL)
+                guard release.native == nil, release.image?.device == inspection.attachment?.device,
+                    release.image.map({
+                        $0.imageURL == record.bridgeURL.appendingPathComponent("Disk.img")
+                    }) ?? true
+                else { throw AttachmentError.imageIdentityChanged }
+            }
             try requireAvailableJournal()
-            guard release.image?.device == inspection.attachment?.device,
-                release.image.map({
-                    $0.imageURL == record.bridgeURL.appendingPathComponent("Disk.img")
-                }) ?? true
-            else { throw AttachmentError.imageIdentityChanged }
             let confirmed = try await forcedReleaseInspection(record)
             guard confirmed.ownership == inspection.ownership,
                 confirmed.attachment?.device == inspection.attachment?.device
@@ -370,6 +603,19 @@ public actor AttachmentCoordinator {
             let inspection = try await forcedReleaseInspection(record)
             guard (inspection.connectionState != .connected) == request.reportsLostConnection
             else { throw AttachmentError.imageIdentityChanged }
+            if record.nativeControllerIdentifier != nil {
+                guard let binding = request.release.native,
+                    let session = nativeSessions[id] as? any NativeForceEjectingSession,
+                    binding.connection == id,
+                    binding.controller == record.nativeControllerIdentifier,
+                    binding.medium.device == inspection.attachment?.device
+                else { throw AttachmentError.imageIdentityChanged }
+                try await session.forceEject(
+                    binding, reportsLostConnection: request.reportsLostConnection,
+                    beforeReleasing: { try await self.requireAvailableJournal() })
+                try await finishNativePublication(record)
+                return
+            }
             observe(inspection.connectionState, on: &record)
             record.connectionRoute = nil
             // A reconnecting extension would otherwise hold the release while its I/O waits
@@ -416,8 +662,19 @@ public actor AttachmentCoordinator {
     private func forcedReleaseInspection(_ record: AttachedDisk) async throws
         -> AttachmentInspection
     {
-        let inspection = try await backend.forcedReleaseInspection(
-            record.descriptor, at: record.bridgeURL)
+        let inspection: AttachmentInspection
+        if record.nativeControllerIdentifier != nil {
+            guard let session = nativeSessions[record.id] else {
+                throw AttachmentError.ownershipUnverified
+            }
+            inspection = try await session.inspection()
+            guard inspection.ownership == .verified, inspection.attachment != nil else {
+                throw AttachmentError.ownershipUnverified
+            }
+        } else {
+            inspection = try await backend.forcedReleaseInspection(
+                record.descriptor, at: record.bridgeURL)
+        }
         try requireAvailableJournal()
         guard inspection.ownership != .conflicting,
             inspection.ownership == .verified || inspection.attachment == nil
@@ -428,6 +685,36 @@ public actor AttachmentCoordinator {
             throw AttachmentError.imageIdentityChanged
         }
         return inspection
+    }
+
+    /// Between health refreshes, a cheap check of each disk `isCheckedBetweenHealthRefreshes`
+    /// selects: true when one answers a connection state other than the one last observed, so
+    /// `refreshHealth` should observe the disks now; false when every answer matches; nil when
+    /// no disk could be checked this way, so there's nothing to check before the next regular
+    /// refresh. A guard that refused a write, for example, leaves the session connected while
+    /// the disk's writes have stopped. Nothing is recorded here. A disk being connected or
+    /// ejected is skipped, as in `refreshHealth`. An extension that doesn't answer reads as
+    /// unknown and is observed in full; it is then no longer selected, so it adds at most one
+    /// waiting read.
+    public func healthRefreshSuggested() async -> Bool? {
+        guard operationReady else { return nil }
+        // A refresh in progress observes the disks anyway; check again at the next wake.
+        guard !refreshing else { return false }
+        let candidates = disks.filter {
+            $0.isCheckedBetweenHealthRefreshes && !busyKeys.contains(identity($0.descriptor))
+        }
+        var checked = false
+        for record in candidates {
+            guard !Task.isCancelled else { return nil }
+            // No cheaper check than a full inspection: left to the regular refreshes.
+            guard
+                let state = await backend.connectionStateHint(
+                    record.descriptor, at: record.bridgeURL)
+            else { continue }
+            if state != records[record.id]?.connectionState { return true }
+            checked = true
+        }
+        return checked ? false : nil
     }
 
     /// Read-only observation. Health is never persisted, and stale observations cannot replace
@@ -442,12 +729,20 @@ public actor AttachmentCoordinator {
                 && !busyKeys.contains(identity($0.descriptor))
         }
         guard !candidates.isEmpty else { return }
-        let results: [UUID: Result<AttachmentInspection, any Error>]
-        do {
-            results = try await backend.inspectBridges(candidates.map { try $0.journalEntry() })
-        } catch {
-            if Task.isCancelled { return }
-            results = Dictionary(uniqueKeysWithValues: candidates.map { ($0.id, .failure(error)) })
+        let bridges = candidates.filter { $0.nativeControllerIdentifier == nil }
+        var results: [UUID: Result<AttachmentInspection, any Error>] = [:]
+        if !bridges.isEmpty {
+            do {
+                results = try await backend.inspectBridges(bridges.map { try $0.journalEntry() })
+            } catch {
+                for record in bridges { results[record.id] = .failure(error) }
+            }
+        }
+        for record in candidates where record.nativeControllerIdentifier != nil {
+            guard let session = nativeSessions[record.id], !Task.isCancelled else { continue }
+            do { results[record.id] = .success(try await session.inspection()) } catch {
+                results[record.id] = .failure(error)
+            }
         }
         guard operationReady, generation == epoch, !Task.isCancelled else { return }
         for snapshot in candidates {
@@ -458,7 +753,7 @@ public actor AttachmentCoordinator {
             if case .success(let observation) = results[snapshot.id],
                 observation.ownership == .verified,
                 observation.attachment?.device == current.attachment?.device,
-                observation.attachment != nil
+                observation.attachment != nil || current.directFileVolumeURL != nil
             {
                 current.attachment = observation.attachment
                 observe(observation.connectionState, on: &current)
@@ -486,7 +781,19 @@ public actor AttachmentCoordinator {
 
     private func disconnectRecord(_ id: UUID) async throws {
         do { try await disconnectCurrentRecord(id) } catch {
-            recordFailure(id, error, preservingBusyVerification: true)
+            // A failed native drain can leave the very same disk owned and stopped.
+            // Recheck the session before replacing its health with an unknown state.
+            if (error as? POSIXError)?.code == .EIO, let session = nativeSessions[id],
+                let record = records[id],
+                let observed = try? await inspectNative(session, record: record),
+                !journalUnavailable
+            {
+                records[id] = observed
+            } else {
+                recordFailure(id, error, preservingBusyVerification: true)
+            }
+            // A refresh begun before the eject must not restore an older health observation.
+            generation = UUID()
             throw error
         }
     }
@@ -495,7 +802,8 @@ public actor AttachmentCoordinator {
         _ id: UUID, _ error: any Error, preservingBusyVerification: Bool = false
     ) {
         guard var record = records[id] else { return }
-        record.resourceCleanupError = error as? MountResourceCleanupError
+        record.resourceCleanupError =
+            record.nativeControllerIdentifier == nil ? error as? MountResourceCleanupError : nil
         if record.resourceCleanupError != nil {
             // This error is produced only after mount, image, and directory absence checks.
             // Keep it in memory; a reopened journal must inspect the resources again.
@@ -515,6 +823,15 @@ public actor AttachmentCoordinator {
     private func disconnectCurrentRecord(_ id: UUID) async throws {
         try requireAvailableJournal()
         guard var record = records[id] else { throw ProtocolError.invalidState }
+        if record.nativeControllerIdentifier != nil {
+            if let session = nativeSessions[id] {
+                try await session.eject()
+                try await finishNativePublication(record)
+            } else {
+                try forgetReleasedNative(record)
+            }
+            return
+        }
         let inspection = try await backend.inspectBridge(record.descriptor, at: record.bridgeURL)
         try requireAvailableJournal()
         guard inspection.ownership != .conflicting,

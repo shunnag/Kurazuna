@@ -14,6 +14,12 @@ public struct DiskAttachment: Sendable, Equatable {
         self.volumeURLs = volumeURLs
         self.volumeMountIssue = volumeMountIssue
     }
+
+    /// The EFI system partition can mount alongside a data volume.
+    static func isEFIPartition(_ content: String?) -> Bool {
+        guard let content else { return false }
+        return ["EFI", "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"].contains(content.uppercased())
+    }
 }
 
 public struct VolumeMountIssue: Error, Sendable, Equatable {
@@ -26,18 +32,31 @@ public struct VolumeMountIssue: Error, Sendable, Equatable {
 }
 
 public enum AttachmentRecoveryState: Sendable, Equatable {
-    case ready, resourceCleanupPending, needsInspection
+    case ready, resourceCleanupPending, retainedImageWriteReservation, needsInspection
 }
 
 public struct AttachedDisk: Sendable, Identifiable {
     public let id: UUID
     public let descriptor: ConnectionDescriptor
     public let bridgeURL: URL
+    public let nativeControllerIdentifier: String?
+    let retainedWriterID: UUID?
+    /// Quitting this process would close the user client that serves this disk.
+    public internal(set) var ownsNativePublication = false
     public var attachment: DiskAttachment?
+    /// Set only after verifying a live file-serving FSKit mount without an inner disk.
+    public internal(set) var directFileVolumeURL: URL?
     public var phase: AttachmentPhase
     public var verificationFailed: Bool
     /// A live absence observation, never a conclusion drawn from a persisted phase.
     public internal(set) var resourceCleanupError: MountResourceCleanupError?
+    /// Set only after this process has inspected the old writer's resources and found them gone.
+    public var isDetachedReservedImageWriter: Bool {
+        verificationFailed && nativeControllerIdentifier == nil && !descriptor.readOnly
+            && phase == .unmountingBridge && attachment == nil && connectionState == .closed
+            && (resourceCleanupError?.underlying as? NativeWriteAdmissionError)
+                == .imageWriterReserved
+    }
     /// Any state other than reconnecting ends a reconnecting episode.
     public var connectionState = DiskConnectionState.unknown {
         didSet {
@@ -60,6 +79,22 @@ public struct AttachedDisk: Sendable, Identifiable {
             ? connectionRoute?.connectedPortal ?? descriptor.portal : descriptor.portal
     }
     public var needsCleanup: Bool { phase != .connected || verificationFailed }
+
+    public func finderDirectory(for volume: URL) async throws -> URL {
+        guard !needsCleanup, connectionState == .connected,
+            attachment?.volumeURLs.contains(volume) == true
+        else { throw AttachmentError.ownershipUnverified }
+        #if KURAZUNA_MANAGED_FILE_VIEW
+            if PilotGPT.usesManagedFileView(descriptor) {
+                guard descriptor.mountID == id, bridgeURL.lastPathComponent == id.uuidString
+                else { throw AttachmentError.ownershipUnverified }
+                let views = FileViewMounts(
+                    bridgeRoot: bridgeURL.deletingLastPathComponent(), table: CachedMountTable.read)
+                return try await views.finderDirectory(id, for: volume)
+            }
+        #endif
+        return volume
+    }
     /// A forced observation proved that a resource here belongs to something else. Only
     /// explicit recovery, which inspects everything again, clears this live observation.
     public internal(set) var forcedReleaseRefused = false
@@ -71,10 +106,32 @@ public struct AttachedDisk: Sendable, Identifiable {
     /// its normal ejection may have to wait for the server; the confirmation says that unsaved
     /// changes will be lost.
     public var offersForcedRelease: Bool {
-        guard resourceCleanupError == nil, !forcedReleaseRefused, connectionState != .connected
+        guard nativeControllerIdentifier == nil || ownsNativePublication,
+            resourceCleanupError == nil,
+            !forcedReleaseRefused, connectionState != .connected
         else { return false }
         if connectionState == .reconnecting { return reconnectingLongEnough }
+        if ownsNativePublication, connectionState == .interrupted || connectionState == .closed {
+            return true
+        }
+        // A writable disk the file system extension serves whose writes have stopped, after a
+        // refused or failed write: its normal ejection can't complete, whatever error it fails
+        // with, so the release is offered without waiting for one.
+        if nativeControllerIdentifier == nil, !descriptor.readOnly, connectionState == .interrupted
+        {
+            return true
+        }
         return verificationFailed || phase == .unmountingBridge
+    }
+
+    /// A writable disk the file system extension serves, last observed connected or
+    /// reconnecting: the only kind whose connection state is read between full health checks
+    /// (`AttachmentCoordinator.healthRefreshSuggested`). A disk already shown stopped, unknown
+    /// or unverified, a read-only one and a native one wait for the full checks.
+    public var isCheckedBetweenHealthRefreshes: Bool {
+        phase == .connected && !verificationFailed && !descriptor.readOnly
+            && nativeControllerIdentifier == nil
+            && (connectionState == .connected || connectionState == .reconnecting)
     }
 
     /// Stamps the start of a reconnecting episode and evaluates its length at `now`.
@@ -89,6 +146,8 @@ public struct AttachedDisk: Sendable, Identifiable {
         id = entry.id
         descriptor = entry.descriptor
         bridgeURL = entry.bridgeURL
+        nativeControllerIdentifier = entry.nativeControllerIdentifier
+        retainedWriterID = entry.retainedWriterID
         attachment = nil
         phase = entry.phase
         verificationFailed = true
@@ -96,7 +155,10 @@ public struct AttachedDisk: Sendable, Identifiable {
 
     func journalEntry() throws -> AttachmentJournalEntry {
         try AttachmentJournalEntry(
-            id: id, descriptor: descriptor, bridgeURL: bridgeURL, phase: phase)
+            id: id, descriptor: descriptor, bridgeURL: bridgeURL,
+            phase: nativeControllerIdentifier == nil ? phase : .nativePublication,
+            nativeControllerIdentifier: nativeControllerIdentifier,
+            retainedWriterID: retainedWriterID)
     }
 }
 
@@ -105,6 +167,13 @@ public enum AttachmentError: Error, Sendable, Equatable {
     case duplicateConnections
     case invalidImageResponse
     case readOnlyGeometryRequired
+    /// A true-4Kn disk with a Mac OS Extended volume: only APFS and exFAT are written there.
+    case readOnlyHFSPlusRequired
+    /// A true-4Kn disk whose contents aren't a GUID partition map of APFS or exFAT volumes.
+    case readOnlyContentRequired
+    case targetWriteProtected
+    case diskImagePresentationRequired
+    case damagedPartitionMap
     case writeCompletionUnavailable
     case imageIdentityChanged
     case ownershipUnverified
@@ -133,6 +202,26 @@ public struct AttachmentInspection: Sendable {
     }
 }
 
+/// The owner serves requests after Connect returns and through normal unmount.
+public protocol NativeAttachmentSession: Sendable {
+    var readOnly: Bool { get }
+    func inspection() async throws -> AttachmentInspection
+    func eject() async throws
+}
+
+extension NativeAttachmentSession {
+    // Existing session providers only published read-only media.
+    public var readOnly: Bool { true }
+}
+
+public protocol NativeForceEjectingSession: NativeAttachmentSession {
+    func releaseIdentity() async throws -> NativeSCSIReleaseIdentity
+    func forceEject(
+        _ confirmation: NativeSCSIReleaseIdentity, reportsLostConnection: Bool,
+        beforeReleasing: @Sendable () async throws -> Void)
+        async throws
+}
+
 public protocol AttachmentBackend: Sendable {
     func bridgeURL(for id: UUID) async throws -> URL
     func untrackedBridges(excluding trackedURLs: [URL]) async throws -> [URL]
@@ -141,6 +230,12 @@ public protocol AttachmentBackend: Sendable {
         -> AttachmentInspection
     func inspectBridges(_ entries: [AttachmentJournalEntry]) async throws
         -> [UUID: Result<AttachmentInspection, any Error>]
+    /// A cheap check between health inspections: the connection state the bridge's extension
+    /// answers now, read with a deadline. Nil when there's no cheaper check than
+    /// `inspectBridge`: the disk then waits for the regular full checks. Only a reason to
+    /// inspect the bridge again; nothing is concluded from it.
+    func connectionStateHint(_ descriptor: ConnectionDescriptor, at bridgeURL: URL) async
+        -> DiskConnectionState?
     func attachImage(_ descriptor: ConnectionDescriptor, at bridgeURL: URL) async throws
         -> DiskAttachment
     func detachImage(_ attachment: DiskAttachment, descriptor: ConnectionDescriptor, bridgeURL: URL)
@@ -197,6 +292,10 @@ extension AttachmentBackend {
     public func abandonConnectionRecovery(_ descriptor: ConnectionDescriptor, at bridgeURL: URL)
         async
     {}
+
+    public func connectionStateHint(_ descriptor: ConnectionDescriptor, at bridgeURL: URL) async
+        -> DiskConnectionState?
+    { nil }
 
     public func forcedReleaseInspection(_ descriptor: ConnectionDescriptor, at bridgeURL: URL)
         async throws -> AttachmentInspection
@@ -340,16 +439,23 @@ public struct SystemAttachmentBackend: AttachmentBackend {
     private let root: URL
     private let diskImages: DiskImages
     private let blockResources: BlockMountResources?
+    /// Whether writable connections exclude native SCSI writers on this Mac.
+    let excludesNativeWriters: Bool
+    private let pendingNativeWrite: @Sendable () throws -> NativeWriteAdmissionError?
     private let mountCommand: MountRunner
     private let resources: (any MountResourceStore)?
     private let readAttribute: AttributeReader
     private let writeAttribute: AttributeWriter
     private let removeDirectory: DirectoryRemover
     private let mounts: @Sendable () throws -> [CachedMountTable.Entry]
+    private let fileViews: FileViewMounts
     private let paths: PathQueries
     private let unmountPath: BridgeUnmounter
     private let busyWait: BusyBridgeWait
-    public init(root: URL) {
+    /// - Parameter excludesNativeWriters: Only a build containing the native SCSI route
+    ///   publishes native writers. Without it, a writable connection consults no machine-wide
+    ///   state and leaves none behind.
+    public init(root: URL, excludesNativeWriters: Bool = false) {
         // Unsigned command-line probes retain the legacy URL path. A signed app with
         // shared metadata configured must fail closed if that store is unavailable.
         let configured =
@@ -361,10 +467,12 @@ public struct SystemAttachmentBackend: AttachmentBackend {
         self.init(
             root: root,
             resources: configured || blockEnabled
-                ? KeychainMountResourceStore.sharedForCurrentBundle() : nil,
+                ? KeychainMountResourceStore.sharedForCurrentBundle(
+                    excludesNativeWriters: excludesNativeWriters) : nil,
             blockResources: blockEnabled
                 ? BlockMountResources(
                     bridgeRoot: root.standardizedFileURL.resolvingSymlinksInPath()) : nil,
+            excludesNativeWriters: excludesNativeWriters,
             mountCommand: { program, arguments, timeout in
                 try await SystemCommand.run(program, arguments: arguments, timeout: timeout)
             })
@@ -372,6 +480,8 @@ public struct SystemAttachmentBackend: AttachmentBackend {
     init(
         root: URL, resources: (any MountResourceStore)? = nil,
         blockResources: BlockMountResources? = nil, diskImages: DiskImages = DiskImages(),
+        excludesNativeWriters: Bool = false,
+        pendingNativeWrite: (@Sendable () throws -> NativeWriteAdmissionError?)? = nil,
         mountCommand: @escaping MountRunner,
         readAttribute: @escaping AttributeReader = {
             await BridgeAttributeRead.bounded(path: $0, name: $1, capacity: $2)
@@ -390,6 +500,11 @@ public struct SystemAttachmentBackend: AttachmentBackend {
         busyWait: BusyBridgeWait = .system
     ) {
         self.root = root.standardizedFileURL.resolvingSymlinksInPath()
+        fileViews = FileViewMounts(bridgeRoot: self.root, table: mounts)
+        self.excludesNativeWriters = excludesNativeWriters
+        self.pendingNativeWrite =
+            pendingNativeWrite
+            ?? Self.pendingNativeWrite(excludingNativeWriters: excludesNativeWriters)
         self.mountCommand = mountCommand
         self.resources = resources
         self.blockResources = blockResources
@@ -401,6 +516,16 @@ public struct SystemAttachmentBackend: AttachmentBackend {
         self.paths = paths
         self.unmountPath = unmountPath
         self.busyWait = busyWait
+    }
+
+    /// The native-writer check of this policy; `directory` replaces both claim directories
+    /// for validation.
+    static func pendingNativeWrite(excludingNativeWriters: Bool, in directory: URL? = nil)
+        -> @Sendable () throws -> NativeWriteAdmissionError?
+    {
+        guard excludingNativeWriters else { return { nil } }
+        guard let directory else { return { try NativeWriteClaim.pending() } }
+        return { try NativeWriteClaim.pending(in: directory, machineDirectory: directory) }
     }
 
     public func bridgeURL(for id: UUID) async throws -> URL {
@@ -488,8 +613,20 @@ public struct SystemAttachmentBackend: AttachmentBackend {
         throw ProtocolError.busy
     }
 
+    // Recheck before launching the extension, including its one permitted load retry.
+    // A different portal or sector size may present the same underlying storage.
+    private func checkNativeWrite(_ descriptor: ConnectionDescriptor) throws {
+        guard !descriptor.readOnly else { return }
+        let issue: NativeWriteAdmissionError?
+        do { issue = try pendingNativeWrite() } catch {
+            throw NativeWriteAdmissionError.statusUnavailable
+        }
+        if let issue { throw issue }
+    }
+
     public func mountBridge(_ descriptor: ConnectionDescriptor, at url: URL) async throws {
         try validate(url, descriptor: descriptor)
+        try checkNativeWrite(descriptor)
         try FileManager.default.createDirectory(
             at: root, withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
@@ -517,10 +654,22 @@ public struct SystemAttachmentBackend: AttachmentBackend {
             url.path,
         ]
         try Task.checkCancellation()
-        let runner = mountCommand
+        let store = resources as? KeychainMountResourceStore
+        let generation = await store?.writeGeneration(for: descriptor)
+        let runner: MountRunner = { [mountCommand] program, arguments, timeout in
+            do { return try await mountCommand(program, arguments, timeout) } catch {
+                if let generation,
+                    let refusal = await store?.refusal(for: descriptor, generation: generation)
+                {
+                    throw refusal.error
+                }
+                throw error
+            }
+        }
         // Let the bounded mount finish before cancellation so recovery can observe and unload it.
         // Initialization has a 45-second budget; leave time for its failure and cleanup callbacks.
         let deadline = ContinuousClock.now.advanced(by: .seconds(60))
+        try checkNativeWrite(descriptor)
         do {
             _ = try await Task.detached { try await runner("/sbin/mount", arguments, 60) }.value
         } catch let error as SystemCommandError where Self.isInitialExtensionLaunchFailure(error) {
@@ -559,6 +708,7 @@ public struct SystemAttachmentBackend: AttachmentBackend {
             try Task.checkCancellation()
             let remaining = ContinuousClock.now.duration(to: deadline).components.seconds
             guard remaining >= 45 else { throw error }
+            try checkNativeWrite(descriptor)
             Logger(subsystem: ApplicationIdentity.current.bundleIdentifier, category: "Mount")
                 .notice("Retrying initial FSKit extension launch once")
             _ = try await Task.detached {
@@ -600,16 +750,117 @@ public struct SystemAttachmentBackend: AttachmentBackend {
         return results
     }
 
+    #if KURAZUNA_EXFAT_FILE_TEST || KURAZUNA_HFS_FILE_TEST
+        func verifyDirectFileVolume(_ descriptor: ConnectionDescriptor, at url: URL) async throws {
+            try await requireOwnership(descriptor, at: url, verifyWritePolicy: true)
+            guard PilotGPT.presentsDirectFile(descriptor), descriptor.imagePresentation == .raw,
+                !((try await diskImages.inventory()).hasImage(under: url)),
+                connectionState(at: url) == .connected,
+                let route = connectionRoute(descriptor, at: url),
+                route.connectedPortal.host == "127.0.0.1",
+                route.contactedPortals.allSatisfy({ $0.host == "127.0.0.1" }),
+                let store = resources as? KeychainMountResourceStore,
+                let grant = await store.ejection(for: descriptor)
+            else { throw AttachmentError.ownershipUnverified }
+
+            let root = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard root >= 0 else { throw AttachmentError.ownershipUnverified }
+            defer { close(root) }
+            var raw = stat()
+            var file = stat()
+            var directory = stat()
+            let fd = openat(root, "Destination", O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw AttachmentError.ownershipUnverified }
+            defer { close(fd) }
+            #if KURAZUNA_HFS_FILE_TEST
+                let maximum = Int64(try PilotGPT.FileFixture.load().sectorCount * 4096)
+            #else
+                let maximum = Int64(PilotGPT.exFATPartition.count * PilotGPT.block)
+            #endif
+            let expected = try descriptor.resourceIdentity
+            var identity = [UInt8](repeating: 0, count: expected.count + 1)
+            let size = identity.withUnsafeMutableBytes {
+                fgetxattr(
+                    fd, ConnectionDescriptor.identityAttributeName, $0.baseAddress, $0.count, 0, 0)
+            }
+            guard fstat(root, &directory) == 0,
+                fstatat(root, "Disk.img", &raw, AT_SYMLINK_NOFOLLOW) == -1, errno == ENOENT,
+                fstat(fd, &file) == 0, file.st_dev == directory.st_dev,
+                file.st_mode & S_IFMT == S_IFREG, file.st_size >= 0,
+                file.st_size <= maximum,
+                size == expected.count, Data(identity.prefix(size)) == expected
+            else { throw AttachmentError.ownershipUnverified }
+            try await store.recordDirectFileVolume(for: grant)
+        }
+    #endif
+
     public func attachImage(_ descriptor: ConnectionDescriptor, at bridgeURL: URL) async throws
         -> DiskAttachment
     {
         try await requireOwnership(descriptor, at: bridgeURL, verifyWritePolicy: true)
         let image = bridgeURL.appendingPathComponent("Disk.img")
-        guard try await !diskImages.inventory().hasImage(under: bridgeURL, excluding: image) else {
+        guard try await !self.diskImages.inventory().hasImage(under: bridgeURL, excluding: image)
+        else {
             throw AttachmentError.ownershipUnverified
         }
-        return try await diskImages.attachImage(
+        #if KURAZUNA_FSKIT_WRITE_TEST
+            var diskImages = self.diskImages
+            if let id = PilotGPT.listedWriteDisk(for: descriptor) {
+                guard descriptor.imagePresentation == .raw, descriptor.mountID != nil,
+                    connectionState(at: bridgeURL) == .connected,
+                    let route = connectionRoute(descriptor, at: bridgeURL),
+                    route.connectedPortal.host == "127.0.0.1",
+                    route.contactedPortals.allSatisfy({ $0.host == "127.0.0.1" })
+                else { throw AttachmentError.ownershipUnverified }
+                diskImages.writableTestDisk = id
+            }
+        #endif
+        let store = resources as? KeychainMountResourceStore
+        let ejection = await store?.ejection(for: descriptor)
+        let attachment = try await diskImages.attachImage(
             at: image, readOnly: descriptor.readOnly, presentation: descriptor.imagePresentation)
+        if let ejection,
+            let members = try? await diskImages.inventory().mountedMembers(
+                at: image, device: attachment.device)
+        {
+            let roots = await BoundedCall.run(
+                deadline: BoundedCall.deadline, timedOut: [ImageMountRoot]()
+            ) {
+                (try? members.sorted(by: { $0.key < $1.key }).map {
+                    try ImageMountRoot(path: $0.key, source: $0.value)
+                }) ?? []
+            }
+            await store?.recordMountedRoots(roots, for: ejection)
+        }
+        #if KURAZUNA_MANAGED_FILE_VIEW
+            if PilotGPT.usesManagedFileView(descriptor) {
+                guard let id = descriptor.mountID, let volume = attachment.volumeURLs.first,
+                    attachment.volumeURLs.count == 1, volume.path == "/Volumes/G4K28E6764D"
+                else { throw AttachmentError.ownershipUnverified }
+                let images = self.diskImages
+                let expected = try await images.captureForceEjectionIdentity(attachment, at: image)
+                let members = try await images.inventory().mountedMembers(
+                    at: image, device: attachment.device)
+                guard let bsd = members[volume.path] else {
+                    throw AttachmentError.imageIdentityChanged
+                }
+                let member = try ImageMountRoot(path: volume.path, source: bsd)
+                try await fileViews.publish(
+                    connection: id, member: member, child: "rename-lookup", image: image,
+                    imageIdentity: descriptor.resourceIdentity, module: "kzscopeview",
+                    runner: mountCommand
+                ) {
+                    let current = try await images.captureForceEjectionIdentity(
+                        attachment, at: image)
+                    let entries = try await images.inventory().mountedMembers(
+                        at: image, device: attachment.device)
+                    guard expected == current, members == entries else {
+                        throw AttachmentError.imageIdentityChanged
+                    }
+                }
+            }
+        #endif
+        return attachment
     }
 
     public func detachImage(
@@ -620,7 +871,24 @@ public struct SystemAttachmentBackend: AttachmentBackend {
         guard try await !diskImages.inventory().hasImage(under: bridgeURL, excluding: image) else {
             throw AttachmentError.ownershipUnverified
         }
-        try await diskImages.detach(attachment, at: image)
+        if let id = descriptor.mountID { try await fileViews.release(id) }
+        let store = resources as? KeychainMountResourceStore
+        let ejection = await store?.ejection(for: descriptor)
+        var unmountedMembers = false
+        if let ejection, let roots = await store?.mountedRoots(for: ejection),
+            let snapshot = try? await diskImages.inventory(),
+            let current = try? snapshot.mountedMembers(at: image, device: attachment.device)
+        {
+            let devices = try snapshot.unmountDevices(at: image)
+            unmountedMembers = try await DiskImages.unmountMembers(roots, matching: current) {
+                try diskImages.requireNoFileViews(on: devices)
+            }
+        }
+        if try await diskImages.detachIfPresent(attachment, at: image), let ejection,
+            unmountedMembers
+        {
+            await store?.didEjectImage(ejection)
+        }
     }
 
     // MARK: Forced release
@@ -713,6 +981,16 @@ public struct SystemAttachmentBackend: AttachmentBackend {
         }
     }
 
+    /// One attribute read with the usual deadline, of this record's bridge path. An extension
+    /// that doesn't answer in time, or at all, reads as `.unknown`, which differs from any
+    /// state the coordinator keeps for a connected disk, so it is inspected again in full.
+    public func connectionStateHint(_ descriptor: ConnectionDescriptor, at bridgeURL: URL) async
+        -> DiskConnectionState?
+    {
+        guard (try? validateLexically(bridgeURL, descriptor: descriptor)) != nil else { return nil }
+        return await forcedConnectionState(at: bridgeURL)
+    }
+
     private func forcedConnectionState(at url: URL) async -> DiskConnectionState {
         guard
             case .value(let bytes) = await readAttribute(
@@ -792,8 +1070,14 @@ public struct SystemAttachmentBackend: AttachmentBackend {
             try await forcedBridgeResource(descriptor, at: bridgeURL, observation: second)
                 == resource
         else { throw AttachmentError.imageIdentityChanged }
+        let view: FileViewMounts.Observation?
+        if let id = descriptor.mountID {
+            view = try await fileViews.capture(id)
+        } else {
+            view = nil
+        }
         return ForcedReleaseIdentity(
-            image: image, bridgeMounted: first.mounted, bridgeResource: resource)
+            image: image, bridgeMounted: first.mounted, bridgeResource: resource, fileView: view)
     }
 
     public func forceReleaseImage(
@@ -821,6 +1105,15 @@ public struct SystemAttachmentBackend: AttachmentBackend {
             try await forcedBridgeResource(descriptor, at: bridgeURL, observation: current)
                 == identity.bridgeResource
         else { throw AttachmentError.imageIdentityChanged }
+        if let id = descriptor.mountID {
+            if identity.fileView != nil {
+                guard
+                    try await diskImages.captureForceEjectionIdentity(attachment, at: image)
+                        == expected
+                else { throw AttachmentError.imageIdentityChanged }
+            }
+            try await fileViews.release(id, force: true, confirmed: identity.fileView)
+        }
         try await diskImages.forceDetach(expected, at: image, beforeEjecting: beforeReleasing)
     }
 
@@ -843,6 +1136,22 @@ public struct SystemAttachmentBackend: AttachmentBackend {
         }
         var inventory = try await diskImages.inventory()
         let image = bridgeURL.appendingPathComponent("Disk.img")
+        if let id = descriptor.mountID, try inventory.forcedAttachment(at: image) == nil,
+            try identity.fileView != nil || fileViews.hasRecord(id)
+        {
+            let initial = try await forcedObservation(
+                descriptor, at: bridgeURL, inventory: inventory)
+            guard initial.ownership != .conflicting else {
+                throw AttachmentError.ownershipUnverified
+            }
+            if initial.mounted {
+                guard identity.bridgeMounted,
+                    try await forcedBridgeResource(descriptor, at: bridgeURL, observation: initial)
+                        == identity.bridgeResource
+                else { throw AttachmentError.imageIdentityChanged }
+            }
+            try await fileViews.release(id, force: true, confirmed: identity.fileView)
+        }
         if inventory.hasPendingEjection(at: image), try inventory.forcedAttachment(at: image) == nil
         {
             // The image is gone, but an earlier ejection of it hasn't ended: give it the same
@@ -957,9 +1266,19 @@ public struct SystemAttachmentBackend: AttachmentBackend {
         guard try await !diskImages.inventory().hasImage(under: bridgeURL) else {
             throw POSIXError(.EBUSY)
         }
-        switch try ownership(descriptor, at: bridgeURL) {
+        let bridge = try ownership(descriptor, at: bridgeURL)
+        guard bridge != .conflicting else { throw AttachmentError.ownershipUnverified }
+        if let id = descriptor.mountID { try await fileViews.release(id) }
+        switch bridge {
         case .conflicting: throw AttachmentError.ownershipUnverified
-        case .verified: try await unmountVerifiedBridge(descriptor, at: bridgeURL)
+        case .verified:
+            let store = resources as? KeychainMountResourceStore
+            let ejection = await store?.ejection(for: descriptor)
+            if try await unmountVerifiedBridge(descriptor, at: bridgeURL, grant: ejection?.id),
+                let ejection
+            {
+                await store?.didUnmountBridge(ejection)
+            }
         case .absent: break
         }
         try await discardEmptyBridge(descriptor, at: bridgeURL)
@@ -971,17 +1290,27 @@ public struct SystemAttachmentBackend: AttachmentBackend {
     /// record's. Still busy then, the disk is reported in use (EBUSY), which keeps its verified
     /// connection. Any other failure, such as the EIO of a stopped disk's final
     /// synchronization, is reported at once as the umount command reported it.
-    private func unmountVerifiedBridge(_ descriptor: ConnectionDescriptor, at url: URL)
-        async throws
+    private func unmountVerifiedBridge(
+        _ descriptor: ConnectionDescriptor, at url: URL, grant: UUID?
+    )
+        async throws -> Bool
     {
         let started = busyWait.now()
         while true {
             // As the umount command did: a cancelled ejection starts no unmount. One that has
             // started runs to its result or deadline.
             try Task.checkCancellation()
-            switch await unmountPath(url.path) {
+            let result: BridgeUnmount
+            if let grant {
+                guard let entry = try mountEntry(at: url) else { return false }
+                result = await BridgeUnmount.bounded(
+                    path: url.path, source: entry.source, grant: grant)
+            } else {
+                result = await unmountPath(url.path)
+            }
+            switch result {
             case .unmounted:
-                return
+                return true
             case .timedOut:
                 throw SystemCommandError.timedOut(program: "umount")
             case .failed(let code) where code == EBUSY:
@@ -991,7 +1320,7 @@ public struct SystemAttachmentBackend: AttachmentBackend {
                 switch try ownership(descriptor, at: url) {
                 case .verified: continue
                 // Unmounted meanwhile, for example by the user; the caller discards the rest.
-                case .absent: return
+                case .absent: return false
                 case .conflicting: throw AttachmentError.ownershipUnverified
                 }
             case .failed(let code):

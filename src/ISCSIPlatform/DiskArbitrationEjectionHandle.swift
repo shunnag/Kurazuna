@@ -84,6 +84,10 @@ final class DiskArbitrationEjectionHandle: DiskEjectionHandle, @unchecked Sendab
                                 kCFAllocatorDefault, session, target.device),
                             try Self.identifier(disk) == target.mediaID
                         else { throw POSIXError(.ENXIO) }
+                        if operation == .unmount {
+                            try CachedMountTable.requireNoFileViews(
+                                on: targets.map(\.device), mounts: CachedMountTable.read())
+                        }
                         guard ContinuousClock.now < deadline else { throw ProtocolError.timedOut }
                         guard cancellation.begin() else { throw CancellationError() }
                         let reply = Reply(

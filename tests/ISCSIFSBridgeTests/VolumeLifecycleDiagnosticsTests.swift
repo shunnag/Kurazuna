@@ -238,3 +238,69 @@ func lifecycleDiagnosticsCannotSerializePrivateResourceOrErrorText(_ foundation:
     #expect(events.values.last?.outcome == .other)
     #expect(events.values.last?.errorCode == 0)
 }
+
+private actor ImageEjectionEvents {
+    private(set) var receipts = 0
+    func record() { receipts += 1 }
+}
+
+@Test(arguments: [
+    "clean", "syncFailure", "openWriter", "deactivate", "neverMounted", "ioFailure", "readFailure",
+])
+private func aManagedImageAttestsOnlyAfterACompletedMountAndSuccessfulFinalBarrier(_ mode: String)
+    async throws
+{
+    let disk = try LifecycleDisk(failure: mode == "ioFailure" ? POSIXError(.EIO) : nil)
+    let events = ImageEjectionEvents()
+    let volume = LUNImageVolume(
+        disk: disk, identifier: UUID(), lifecycleObserver: { _ in },
+        imageWriteCompletion: .init(
+            id: UUID(),
+            synchronize: {
+                if mode == "syncFailure" { throw POSIXError(.EIO) }
+                try await disk.synchronize()
+            }, record: { await events.record() }))
+    if mode != "neverMounted" { try await volume.completeMount() }
+    if mode == "openWriter" { try await volume.openItem(volume.imageItem, modes: .write) }
+    if mode == "readFailure" {
+        await #expect(throws: POSIXError(.EFAULT)) {
+            _ = try await volume.readChunks(
+                from: volume.imageItem, at: 0, length: 1, bufferLength: 1,
+                consume: { _, _ in throw POSIXError(.EFAULT) })
+        }
+    }
+    if mode == "ioFailure" {
+        await #expect(throws: POSIXError(.EIO)) { try await volume.synchronize(flags: .wait) }
+    }
+    if mode == "deactivate" { try await volume.deactivate() }
+    await volume.unmount()
+    await volume.unmount()
+    #expect(await events.receipts == (["clean", "readFailure"].contains(mode) ? 1 : 0))
+    #expect(await disk.closes == 1)
+}
+
+@Test private func aManagedImageJoinsTheRunningAndQueuedCallbacksBeforeAttesting() async throws {
+    let disk = try LifecycleDisk(holdSync: true)
+    let events = ImageEjectionEvents()
+    let volume = LUNImageVolume(
+        disk: disk, identifier: UUID(), lifecycleObserver: { _ in },
+        imageWriteCompletion: .init(
+            id: UUID(),
+            synchronize: { try await disk.synchronize() },
+            record: { await events.record() }))
+    try await volume.completeMount()
+    let first = Task { try await volume.synchronize(flags: .wait) }
+    try await awaitLifecycle { await disk.syncHeld }
+    let second = Task { try await volume.synchronize(flags: .wait) }
+    try await awaitLifecycle { await volume.queuedIOCount == 1 }
+    let unmount = Task { await volume.unmount() }
+    try await awaitLifecycle { volume.isImageDraining }
+    await #expect(throws: POSIXError(.EIO)) { try await volume.synchronize(flags: .wait) }
+    #expect(await events.receipts == 0)
+    await disk.releaseSync()
+    try await first.value
+    try await second.value
+    await unmount.value
+    #expect(await disk.flushes == 3)
+    #expect(await events.receipts == 1)
+}

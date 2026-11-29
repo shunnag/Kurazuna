@@ -50,11 +50,13 @@ private actor UnmountedBackend: AttachmentBackend {
     func discardEmptyBridge(_ descriptor: ConnectionDescriptor, at bridgeURL: URL) {}
 }
 
-@Test(arguments: [false, true], [false, true]) @MainActor
+@Test(arguments: [false, true], [(false, false), (false, true), (true, false), (true, true)])
+@MainActor
 private func connectedDisksOfferDiskUtilityAfterAVolumeMountFailure(
-    _ partiallyMounted: Bool, _ hasMountIssue: Bool
+    _ partiallyMounted: Bool, _ access: (readOnly: Bool, hasMountIssue: Bool)
 ) async throws {
-    let backend = UnmountedBackend(partiallyMounted: partiallyMounted, hasMountIssue: hasMountIssue)
+    let backend = UnmountedBackend(
+        partiallyMounted: partiallyMounted, hasMountIssue: access.hasMountIssue)
     let journal = MemoryAttachmentJournal()
     let owner = try AttachmentCoordinator(backend: backend, journal: journal)
     try await owner.restore()
@@ -78,7 +80,7 @@ private func connectedDisksOfferDiskUtilityAfterAVolumeMountFailure(
                 DiskInformation(
                     device: try SCSIInquiry(data: inquiry),
                     capacity: try DiskCapacity(readCapacity16: capacity)))))
-    model.connect(disk, server: server)
+    model.connect(disk, server: server, readOnly: access.readOnly)
     let clock = ContinuousClock()
     let deadline = clock.now.advanced(by: .seconds(3))
     while model.busy {
@@ -90,8 +92,19 @@ private func connectedDisksOfferDiskUtilityAfterAVolumeMountFailure(
     #expect(connected.connectionState == .connected && !connected.needsCleanup)
     #expect(model.recoveryComplete && journal.load().count == 1)
     #expect(connected.attachment?.volumeURLs.count == (partiallyMounted ? 1 : 0))
-    if hasMountIssue {
+    if access.hasMountIssue {
         #expect(model.issue?.title == String(localized: "Volumes Couldn’t Be Mounted"))
+        let expectedMessage =
+            access.readOnly
+            ? String(
+                localized:
+                    "The disk is connected read-only. Ask your storage administrator for a copy of the disk to recover files from an unmounted volume."
+            )
+            : String(
+                localized:
+                    "The disk is connected, but one or more volumes couldn’t be mounted. Check the disk in Disk Utility."
+            )
+        #expect(model.issue?.message == expectedMessage)
         #expect(model.issue?.recoveryAction == .openDiskUtility)
         #expect(model.issue?.detail == "diskutil (1): Not mounted")
     } else {
@@ -108,12 +121,14 @@ private func connectedDisksOfferDiskUtilityAfterAVolumeMountFailure(
     #expect(model.attached.isEmpty && journal.load().isEmpty && model.issue == nil)
 }
 
-private func connectedDisk(target: String, volume: String?) throws -> AttachedDisk {
+private func connectedDisk(target: String, volume: String?, readOnly: Bool = false) throws
+    -> AttachedDisk
+{
     let id = UUID()
     let identity = try InitiatorIdentity.makeNew()
     let descriptor = try ConnectionDescriptor(
         profileID: UUID(), portal: Portal("storage.invalid"), initiatorName: identity.name,
-        targetName: target, lun: LogicalUnit(0), readOnly: false, isid: identity.seed,
+        targetName: target, lun: LogicalUnit(0), readOnly: readOnly, isid: identity.seed,
         mountID: id)
     var disk = AttachedDisk(
         entry: try AttachmentJournalEntry(
@@ -145,6 +160,11 @@ private func connectedDisk(target: String, volume: String?) throws -> AttachedDi
     #expect(
         ConnectedDiskRow.message(for: blank)
             == "No volumes are mounted on this disk. To use a new disk with this Mac, initialize it in Disk Utility."
+    )
+    let recovery = try connectedDisk(target: target, volume: nil, readOnly: true)
+    #expect(
+        ConnectedDiskRow.message(for: recovery)
+            == String(localized: "No volumes are mounted on this disk.")
     )
     // Without a known attachment, as for a connection that couldn't be verified, the disk
     // is still named by its LUN rather than by the target's full name.

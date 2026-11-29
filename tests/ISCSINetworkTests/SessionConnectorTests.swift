@@ -428,6 +428,18 @@ func authenticationFailureDoesNotTryAnotherRedirectAddress(_ duringConnect: Bool
     #expect(await second.closed)
 }
 
+@Test func aDirectConnectionClosesWhenTheTargetRedirects() async throws {
+    let portal = try Portal("a.local")
+    let alternate = try Portal("b.local")
+    let first = try ConnectorTransport([moved([alternate.description])])
+    let factory = ConnectorFactory([portal: first])
+    try await expectConnectorFailure(
+        .limitExceeded("login redirects"), portal: portal, factory: factory,
+        maximumRedirects: 0, maximumAttempts: 1)
+    #expect(factory.portals == [portal])
+    #expect(await first.closed)
+}
+
 @Test func connectionAttemptLimitDoesNotOpenTheNextCandidate() async throws {
     let a = try Portal("a.local")
     let b = try Portal("b.local")

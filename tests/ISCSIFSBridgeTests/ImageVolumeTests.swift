@@ -280,3 +280,42 @@ private func onlyAReadOnlyVolumeStopsReconnectingWhenItsControlIsRead(_ readOnly
         try await volume.xattr(named: state, of: volume.rootItem)
             == DiskConnectionState.interrupted.encoded)
 }
+
+@Test func displacedFileAccessRequiresAnUnreclaimedItem() async throws {
+    let old = try MemoryDisk(blockSize: 4096)
+    let new = try MemoryDisk(blockSize: 4096)
+    let volume = LUNImageVolume(
+        disk: old, identifier: UUID(), owner: UUID(), lifecycleObserver: { _ in },
+        fileName: "Destination", replacementSource: .init(name: "Source", disk: new, size: 4096) {})
+    let operations = volume as any FSVolume.Operations
+    func lookup(_ name: String) async throws -> FSItem {
+        try await operations.lookupItem(
+            named: FSFileName(string: name), inDirectory: volume.rootItem
+        ).0
+    }
+    let destination = try await lookup("Destination")
+    try await operations.reclaimItem(destination)
+    #expect(try await lookup("Destination") === destination)
+    let source = try await lookup("Source")
+    _ = try await volume.renameItem(
+        source, inDirectory: volume.rootItem, named: FSFileName(string: "Source"),
+        to: FSFileName(string: "Destination"), inDirectory: volume.rootItem, overItem: destination)
+    #expect(try await volume.write(contents: Data([1]), to: destination, at: 0) == 1)
+    try await operations.reclaimItem(destination)
+    try await operations.reclaimItem(destination)
+    // Direct calls have no kernel vnode. Exercise the refused reclaim first.
+    #expect(try volume.makeAttributes(of: destination).linkCount == 0)
+    #expect(try await volume.write(contents: Data([1]), to: destination, at: 0) == 1)
+    // Model a successful kernel decision for the stale-callback checks.
+    // The mounted test observes the actual tryReclaim closure on macOS.
+    let displaced = try #require(destination as? ImageItem)
+    displaced.reclaimedAfterReplacement.store(true, ordering: .releasing)
+    #expect(throws: POSIXError(.ESTALE)) { try volume.makeAttributes(of: destination) }
+    await #expect(throws: POSIXError(.ESTALE)) {
+        try await volume.write(contents: Data([2]), to: destination, at: 0)
+    }
+    #expect(try await lookup("Destination") === source)
+    #expect(try await volume.write(contents: Data([3]), to: source, at: 0) == 1)
+    #expect(try await old.read(offset: 0, length: 1) == Data([1]))
+    #expect(try await new.read(offset: 0, length: 1) == Data([3]))
+}

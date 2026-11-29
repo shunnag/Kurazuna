@@ -160,7 +160,7 @@ private struct AbandonFixture {
         let descriptor = descriptor
         return try await controller.load(
             resourceURL: reference.url, readOnly: true, blockMount: identity,
-            withdrawn: { state.checkWithdrawn() }, resolve: { descriptor })
+            withdrawn: { state.checkWithdrawn() }, resolve: { (descriptor, nil) })
     }
 
     /// Releases the next watch sleep once the watch is waiting for it.
@@ -280,7 +280,7 @@ private actor HeldOpener {
     // The generation is gone: another load is accepted.
     let next = try await controller.load(
         resourceURL: f.reference.url, readOnly: true, blockMount: f.identity
-    ) { f.descriptor }
+    ) { (f.descriptor, nil) }
     #expect(next.isMountCompleted == false)
     try await controller.unload(blockDeviceName: "disk41")
 }
@@ -526,7 +526,7 @@ func onlyADefinitelyMissingMountResourceIsWithdrawn(_ kind: String, _ expected: 
     await #expect(throws: ProtocolError.busy) {
         _ = try await controller.load(
             resourceURL: ConnectionResourceReference(descriptor: other).url, readOnly: true,
-            blockMount: otherIdentity, resolve: { other })
+            blockMount: otherIdentity, resolve: { (other, nil) })
     }
     // The refused load reserved nothing: no second watch, and the mounted volume is untouched.
     for _ in 0..<64 { await Task.yield() }

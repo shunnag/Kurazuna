@@ -4,6 +4,8 @@ import ISCSICore
 
 public enum AttachmentPhase: String, Codable, Sendable {
     case mountingBridge, attachingImage, connected, detachingImage, unmountingBridge
+    /// Intent covers driver admission through the disappearance of the last SCSI target.
+    case nativePublication
 }
 
 public struct AttachmentJournalEntry: Codable, Sendable, Equatable {
@@ -11,14 +13,21 @@ public struct AttachmentJournalEntry: Codable, Sendable, Equatable {
     public let descriptor: ConnectionDescriptor
     public let bridgeURL: URL
     public let phase: AttachmentPhase
+    public let nativeControllerIdentifier: String?
+    public let retainedWriterID: UUID?
 
-    public init(id: UUID, descriptor: ConnectionDescriptor, bridgeURL: URL, phase: AttachmentPhase)
+    public init(
+        id: UUID, descriptor: ConnectionDescriptor, bridgeURL: URL, phase: AttachmentPhase,
+        nativeControllerIdentifier: String? = nil, retainedWriterID: UUID? = nil
+    )
         throws
     {
         guard descriptor.mountID == id, bridgeURL.isFileURL, bridgeURL.host?.isEmpty != false,
             bridgeURL.query == nil, bridgeURL.fragment == nil,
             bridgeURL.lastPathComponent == id.uuidString,
-            bridgeURL.standardizedFileURL.path == bridgeURL.path
+            bridgeURL.standardizedFileURL.path == bridgeURL.path,
+            (phase == .nativePublication) == (nativeControllerIdentifier != nil),
+            retainedWriterID == nil || (descriptor.readOnly && retainedWriterID != id)
         else {
             throw ProtocolError.malformed("connection journal entry")
         }
@@ -26,6 +35,11 @@ public struct AttachmentJournalEntry: Codable, Sendable, Equatable {
         self.descriptor = descriptor
         self.bridgeURL = bridgeURL
         self.phase = phase
+        if let name = nativeControllerIdentifier, !NativeSCSIController.isValidIdentifier(name) {
+            throw ProtocolError.malformed("native controller identifier")
+        }
+        self.nativeControllerIdentifier = nativeControllerIdentifier
+        self.retainedWriterID = retainedWriterID
     }
 
     public init(from decoder: any Decoder) throws {
@@ -34,7 +48,10 @@ public struct AttachmentJournalEntry: Codable, Sendable, Equatable {
             id: c.decode(UUID.self, forKey: .id),
             descriptor: c.decode(ConnectionDescriptor.self, forKey: .descriptor),
             bridgeURL: c.decode(URL.self, forKey: .bridgeURL),
-            phase: c.decode(AttachmentPhase.self, forKey: .phase))
+            phase: c.decode(AttachmentPhase.self, forKey: .phase),
+            nativeControllerIdentifier: c.decodeIfPresent(
+                String.self, forKey: .nativeControllerIdentifier),
+            retainedWriterID: c.decodeIfPresent(UUID.self, forKey: .retainedWriterID))
     }
 }
 
@@ -140,7 +157,12 @@ public final class FileAttachmentJournal: AttachmentJournal, @unchecked Sendable
             repeat { count = Darwin.read(fd, &extra, 1) } while count < 0 && errno == EINTR
             guard count == 0 else { throw POSIXError(.EIO) }
             let document = try JSONDecoder().decode(Document.self, from: Data(bytes))
-            guard [1, 2].contains(document.version) else {
+            guard (1...4).contains(document.version),
+                document.version >= 4
+                    || !document.entries.contains(where: { $0.retainedWriterID != nil }),
+                document.version >= 3
+                    || !document.entries.contains(where: { $0.phase == .nativePublication })
+            else {
                 throw ProtocolError.unsupported("connection journal version")
             }
             try validate(document.entries)
@@ -154,7 +176,14 @@ public final class FileAttachmentJournal: AttachmentJournal, @unchecked Sendable
             try validate(entries)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let version = entries.contains { $0.descriptor.targetCHAPUsername != nil } ? 2 : 1
+            let version: Int
+            if entries.contains(where: { $0.retainedWriterID != nil }) {
+                version = 4
+            } else if entries.contains(where: { $0.phase == .nativePublication }) {
+                version = 3
+            } else {
+                version = entries.contains { $0.descriptor.targetCHAPUsername != nil } ? 2 : 1
+            }
             let data = try encoder.encode(Document(version: version, entries: entries))
             guard data.count <= limit else {
                 throw ProtocolError.limitExceeded("connection journal")

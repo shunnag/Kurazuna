@@ -202,10 +202,20 @@ struct MainView: View {
         List(selection: $model.selectedServerID) {
             Section("Servers") {
                 ForEach(model.servers) { server in
+                    let disks = model.attached.filter { $0.descriptor.profileID == server.id }
+                    let interrupted = disks.contains(where: \.warnsAboutUnsavedChanges)
                     Label(
-                        server.displayName, systemImage: "externaldrive.connected.to.line.below"
+                        server.displayName,
+                        systemImage: interrupted
+                            ? "externaldrive.fill.trianglebadge.exclamationmark"
+                            : "externaldrive.connected.to.line.below"
                     )
-                    .badge(connectedCount(server))
+                    .accessibilityLabel(
+                        interrupted
+                            ? Text("\(server.displayName), connection interrupted")
+                            : Text(verbatim: server.displayName)
+                    )
+                    .badge(disks.count)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                     .tag(server.id)
@@ -242,10 +252,6 @@ struct MainView: View {
                 .disabled(!model.canAddServer)
             }
         }
-    }
-
-    private func connectedCount(_ server: ServerProfile) -> Int {
-        model.attached.filter { $0.descriptor.profileID == server.id }.count
     }
 
     /// The activity and its Cancel button, in a bar along the bottom of the window.

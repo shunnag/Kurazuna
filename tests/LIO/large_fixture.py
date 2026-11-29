@@ -38,22 +38,25 @@ def create(path, nonce):
 
 
 def verify(path, nonce, written):
+    expected = [(offset, after if written else before) for offset, before, after in regions(nonce)]
+    return verify_extents(path, BYTE_COUNT, expected, written)
+
+
+def verify_extents(path, byte_count, expected_regions, written):
     """Read every allocated extent and check all other bytes there are zero.
 
     SEEK_HOLE describes logical zero regions, not physically persisted storage.
     No fsync or other extra flush is issued by this observer.
     """
-    assert path.stat().st_size == BYTE_COUNT
+    assert path.stat().st_size == byte_count
     allocated = path.stat().st_blocks * 512
     assert allocated < 16 * 1048576, "Unexpected allocation in sparse test fixture"
-    expected_regions = [(offset, after if written else before)
-                        for offset, before, after in regions(nonce)]
     extents = []
     with path.open("rb", buffering=0) as source:
         for offset, expected in expected_regions:
             assert os.pread(source.fileno(), len(expected), offset) == expected
         cursor = total = 0
-        while cursor < BYTE_COUNT:
+        while cursor < byte_count:
             try:
                 start = os.lseek(source.fileno(), cursor, os.SEEK_DATA)
             except OSError as error:
@@ -61,7 +64,7 @@ def verify(path, nonce, written):
                     break
                 raise
             end = os.lseek(source.fileno(), start, os.SEEK_HOLE)
-            assert cursor <= start < end <= BYTE_COUNT
+            assert cursor <= start < end <= byte_count
             total += end - start
             assert total <= 16 * 1048576 and len(extents) < 128
             expected = bytearray(end - start)
@@ -73,6 +76,6 @@ def verify(path, nonce, written):
             assert actual == expected, "Unexpected bytes outside the intended sparse regions"
             extents.append(dict(offset=start, length=end - start, sha256=hashlib.sha256(actual).hexdigest()))
             cursor = end
-    return dict(byteCount=BYTE_COUNT, allocatedBytes=allocated, scannedDataBytes=total,
+    return dict(byteCount=byte_count, allocatedBytes=allocated, scannedDataBytes=total,
                 mode="written" if written else "original", allAllocatedBytesMatch=True,
                 zeroHolesReportedBySeekHole=True, extraSyncIssued=False, extents=extents)

@@ -91,3 +91,27 @@ private func portBytes(_ name: String = "iqn.2026-10.dev.soba:initiator", format
     #expect(throws: ProtocolError.self) { try intent.advancing(to: .prepared) }
     #expect(throws: ProtocolError.self) { try OwnedReservationIntent(key: 0, binding: binding) }
 }
+
+@Test func reservationBindingRequiresExactlyOneOwnerScope() throws {
+    let mount = UUID()
+    let lease = UUID()
+    func binding(_ mountID: UUID?, _ leaseID: UUID?) throws -> OwnedReservationBinding {
+        try OwnedReservationBinding(
+            sessionID: UUID(), initiatorName: "iqn.2026-10.dev.soba:initiator",
+            targetName: "iqn.2026-10.dev.soba:target", isid: [0x80, 1, 2, 3, 4, 5],
+            tsih: 1, portalGroup: 1, relativeTargetPort: 12, lun: LogicalUnit(0),
+            logicalUnitNames: Data([1]), blockCount: 1024, blockSize: 4096,
+            quiescenceID: leaseID, mountID: mountID)
+    }
+    #expect(throws: ProtocolError.self) { try binding(nil, nil) }
+    #expect(throws: ProtocolError.self) { try binding(mount, lease) }
+    for value in [try binding(mount, nil), try binding(nil, lease)] {
+        let data = try JSONEncoder().encode(value)
+        let encoded = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect((encoded["mountID"] == nil) == (value.mountID == nil))
+        #expect((encoded["quiescenceID"] == nil) == (value.quiescenceID == nil))
+        let restored = try JSONDecoder().decode(OwnedReservationBinding.self, from: data)
+        try restored.validate()
+        #expect(restored == value)
+    }
+}

@@ -39,6 +39,27 @@ private func directoryPage(
     return DirectoryPage(entries: entries, attempts: attempts, verifier: current)
 }
 
+@Test func fixedFileViewUsesItsOwnNameAndEndsBeforeTheUnderlyingDisk() async throws {
+    let disk = try MemoryDisk(blockSize: 4096)
+    let volume = LUNImageVolume(
+        disk: disk, identifier: UUID(), lifecycleObserver: { _ in },
+        fileName: "Destination", fileByteCount: 37)
+    let page = try directoryPage(volume, attributes: FSItem.GetAttributesRequest())
+    #expect(page.entries.map(\.name) == ["Destination"])
+    #expect(page.entries.first?.attributes?.size == 37)
+    #expect(volume.maximumFileSize == 37)
+    let byte = Data([0x45])
+    #expect(try await volume.write(contents: byte, to: volume.imageItem, at: 36) == 1)
+    let count = try await volume.readChunks(
+        from: volume.imageItem, at: 36, length: 4096, bufferLength: 1
+    ) { chunk, _ in #expect(chunk == byte) }
+    #expect(count == 1)
+    await #expect(throws: POSIXError(.ENOSPC)) {
+        try await volume.write(contents: byte, to: volume.imageItem, at: 37)
+    }
+    #expect(try await disk.read(offset: 37, length: 1) == Data([0]))
+}
+
 @Test func ordinaryDirectoryEnumerationIncludesBothRootAliases() async throws {
     let volume = LUNImageVolume(disk: try MemoryDisk(), identifier: UUID())
     let page = try directoryPage(volume)

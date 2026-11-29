@@ -3,5 +3,9 @@ import ISCSIFSBridge
 
 @main
 struct ISCSIFSExtension: UnaryFileSystemExtension {
-    let fileSystem = ISCSIFileSystem()
+    #if KURAZUNA_SCOPE_TRIAL
+        let fileSystem = ScopeTrialFileSystem()
+    #else
+        let fileSystem = ISCSIFileSystem()
+    #endif
 }

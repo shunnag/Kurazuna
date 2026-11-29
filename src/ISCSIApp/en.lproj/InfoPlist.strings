@@ -1,1 +1,2 @@
 "NSLocalNetworkUsageDescription" = "Kurazuna connects to storage servers on your network so you can use their disks on this Mac.";
+"NSSystemExtensionUsageDescription" = "Kurazuna uses a SCSI driver to connect disks with 4096-byte logical sectors.";

@@ -173,6 +173,7 @@ struct StatePreview: App {
             credentialID: connectionPasswordPreview || closedLoginWithPasswordPreview
                 ? UUID() : nil)
         let identity = try InitiatorIdentity.makeNew()
+        let multipleVolumes = CommandLine.arguments.firstIndex(of: "--multiple-volumes")
         var entries: [AttachmentJournalEntry] = []
         let states: [DiskConnectionState]
         if forceEjectionPreview || unverifiedPreview {
@@ -183,6 +184,7 @@ struct StatePreview: App {
             states = [.connected, .connected]
         } else if inUsePreview || metadataCleanupPreview || quitWithConnectedDisk
             || unformattedPreview || searchWithDiskPreview || closedLoginWithDiskPreview
+            || multipleVolumes != nil
         {
             states = [.connected]
         } else if connectionPreview || selectionPreview || settingsFailure {
@@ -205,18 +207,23 @@ struct StatePreview: App {
                     id: id, descriptor: descriptor,
                     bridgeURL: URL(fileURLWithPath: "/private/tmp/iSCSI-Preview/\(id.uuidString)"),
                     phase: index == 3 ? .detachingImage : .connected))
+            var names = [["Archive", "Work", "Projects", "Photos"][index]]
+            if let multipleVolumes {
+                // An optional geometry fixture UUID selects its two generated volume names.
+                if let argument = CommandLine.arguments.dropFirst(multipleVolumes + 1).first,
+                    let nonce = UUID(uuidString: argument)
+                {
+                    names = ["G4K", "X4K"].map { $0 + nonce.uuidString.prefix(8) }
+                } else {
+                    names = ["Archive", "Media"]
+                }
+            }
             observations[id] = AttachmentInspection(
                 ownership: .verified,
                 attachment: DiskAttachment(
                     device: "/dev/disk\(900000 + index)",
                     volumeURLs: unformattedPreview
-                        ? []
-                        : [
-                            URL(
-                                fileURLWithPath:
-                                    "/Volumes/\(["Archive", "Work", "Projects", "Photos"][index])"
-                            )
-                        ]),
+                        ? [] : names.map { URL(fileURLWithPath: "/Volumes/" + $0) }),
                 connectionState: states[index])
         }
         let backend = PreviewBackend(
@@ -508,6 +515,13 @@ private actor PreviewBackend: AttachmentBackend {
             throw SystemCommandError.failed(program: "stat", status: 1, detail: "Preview")
         }
         return observations[id] ?? AttachmentInspection(ownership: .absent, attachment: nil)
+    }
+    /// As the extension answers between health checks; a stopped one doesn't answer.
+    func connectionStateHint(_ descriptor: ConnectionDescriptor, at bridgeURL: URL) async
+        -> DiskConnectionState?
+    {
+        guard let id = descriptor.mountID, !uninspectable.contains(id) else { return .unknown }
+        return observations[id]?.connectionState ?? .unknown
     }
     func forcedReleaseInspection(_ descriptor: ConnectionDescriptor, at bridgeURL: URL)
         async throws -> AttachmentInspection

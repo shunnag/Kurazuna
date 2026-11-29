@@ -23,25 +23,95 @@ private func foundDisk(_ target: String, _ lun: LogicalUnit) -> FoundDisk {
 
 @MainActor private func attachedDisk(
     _ model: AppModel, _ server: ServerProfile, target: String, lun: UInt16,
-    volume: String? = nil, state: DiskConnectionState = .connected
+    volume: String? = nil, state: DiskConnectionState = .connected,
+    native: Bool = false, readOnly: Bool = false
 ) throws -> AttachedDisk {
     let id = UUID()
     let identity = try #require(model.document).identity
     let descriptor = try ConnectionDescriptor(
         profileID: server.id, portal: server.portal, initiatorName: identity.name,
-        targetName: target, lun: LogicalUnit(lun), readOnly: false, isid: identity.seed,
+        targetName: target, lun: LogicalUnit(lun), readOnly: readOnly, isid: identity.seed,
         mountID: id)
     var disk = AttachedDisk(
         entry: try AttachmentJournalEntry(
             id: id, descriptor: descriptor,
             bridgeURL: URL(fileURLWithPath: "/unused-list-test/\(id.uuidString)"),
-            phase: .connected))
+            phase: native ? .nativePublication : .connected,
+            nativeControllerIdentifier: native ? "test.kurazuna.controller" : nil))
+    disk.phase = .connected
+    disk.ownsNativePublication = native
     disk.verificationFailed = false
     disk.attachment = DiskAttachment(
         device: "/dev/disk900000",
         volumeURLs: volume.map { [URL(fileURLWithPath: "/Volumes/\($0)")] } ?? [])
     disk.connectionState = state
     return disk
+}
+
+@Test @MainActor func aStoppedWritableDiskWarnsAboutRecentChanges() throws {
+    let (model, server) = try listModel()
+    let target = "iqn.2026-10.example:workspace"
+    let warning = String(
+        localized:
+            "A file you were saving may be empty or contain only some of your changes. Save a copy of any open files to another disk before ejecting this one."
+    )
+    for state in DiskConnectionState.allCases {
+        for native in [true, false] {
+            for readOnly in [true, false] {
+                var disk = try attachedDisk(
+                    model, server, target: target, lun: 0, state: state, native: native,
+                    readOnly: readOnly)
+                let stopped = state == .interrupted || state == .closed
+                #expect(
+                    (ConnectedDiskRow.message(for: disk) == warning)
+                        == (stopped && !readOnly))
+                disk.verificationFailed = true
+                #expect(ConnectedDiskRow.message(for: disk) != warning)
+                disk.verificationFailed = false
+                disk.ownsNativePublication = false
+                #expect(
+                    (ConnectedDiskRow.message(for: disk) == warning)
+                        == (stopped && !native && !readOnly))
+            }
+        }
+    }
+}
+
+@Test @MainActor func diskAttentionIsRequestedOncePerStoppedPublication() throws {
+    var requests = 0
+    let model = AppModel(requestDiskAttention: { requests += 1 })
+    let server = try ServerProfile(name: "Storage", portal: Portal("storage.invalid"))
+    model.document = try ProfileDocument(identity: .makeNew(), servers: [server])
+    let target = "iqn.2026-10.example:workspace"
+    var first = try attachedDisk(model, server, target: target, lun: 0, native: true)
+    var second = try attachedDisk(model, server, target: target, lun: 1)
+    let readOnly = try attachedDisk(
+        model, server, target: target, lun: 2, state: .interrupted, native: true, readOnly: true)
+    model.attached = [first, second, readOnly]
+    first.connectionState = .reconnecting
+    model.attached = [first, second, readOnly]
+    #expect(requests == 0)
+    first.connectionState = .interrupted
+    model.attached = [first, second, readOnly]
+    #expect(requests == 1)
+    first.verificationFailed = true
+    model.attached = [first, second]
+    first.verificationFailed = false
+    first.connectionState = .closed
+    model.attached = [second, first]
+    #expect(requests == 1)
+    second.connectionState = .interrupted
+    model.attached = [second, first]
+    #expect(requests == 2)
+    model.attached = []
+    let next = try attachedDisk(
+        model, server, target: target, lun: 0, state: .closed, native: true)
+    let other = try attachedDisk(
+        model, server, target: target, lun: 1, state: .interrupted, native: true)
+    model.attached = [next, other]
+    model.attached = [other, next]
+    #expect(requests == 3)
+    #expect(model.forceEjectionRequest == nil && model.issue == nil)
 }
 
 /// The server may report its disks and targets in any order, and in a different order on
