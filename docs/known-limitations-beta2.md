@@ -76,6 +76,12 @@ Kurazunaは、サーバへの書き込みが失敗したときや、接続を回
 
 サーバが取り外し可能と報告するディスクは、セクタの大きさにかかわらず、通信が途切れたときやMacがスリープから復帰したときに自動で再接続せず、停止します。上の手順で強制的に取り出してから接続し直してください。この動作は、実際のサーバでは確かめていません。
 
+### シンプロビジョニングのディスク
+
+サーバのディスクがシンプロビジョニング（データを書き込んだ分だけサーバの容量を使う方式）の場合、Macでファイルを削除しても、サーバの容量は空きません。Kurazunaは、使わなくなった領域をサーバに知らせる命令（UNMAP。TRIMとも呼ばれます）を送りません。また、Kurazunaが使うディスクイメージを通しては、ファイルの削除で空いた領域がmacOSからKurazunaに伝わりません。ファイルの削除と書き込みを繰り返すと、Macに表示される空き領域が十分にあっても、サーバの使用済み領域は増え続けることがあります。サーバのストレージプールの使用済み領域と空き領域は、サーバの管理画面やツールで確かめてください。
+
+この節の内容は、Kurazunaのつくりと、tgtとLIO以外のiSCSIターゲットを使った利用者からの報告、ディスクイメージだけを使ったMacでの確認に基づいています。下の「試験した範囲」の試験には含まれません。
+
 ### 試験した範囲
 
 このページの動作は、LinuxのiSCSIターゲットであるtgtとLIOだけで確かめました。macOS 27.2.1とmacOS 27.3 beta 2を使い、各条件の試験は1回です。試験には公開前の開発中の版を使い、最後の確認には、beta 2として配布する版そのものを使いました。一部の条件は、開発中の版だけ、どちらかのmacOSだけ、またはどちらかのターゲットだけで確かめています。市販のNAS、Windows Server、そのほかのiSCSIターゲットでは、このページの動作を確かめていません。
@@ -155,6 +161,12 @@ An encrypted APFS volume stayed locked after the disk was connected, and no pass
 ### Disks reported as removable
 
 Whatever their sector size, disks that the server reports as removable don’t reconnect automatically after a network interruption or after your Mac wakes from sleep; they stop instead. Force eject the disk as described above, then connect it again. This behavior hasn’t been checked with a real server.
+
+### Thin-provisioned disks
+
+If the server’s disk is thin-provisioned (it uses space on the server only for data that has been written), deleting files on your Mac doesn’t free space on the server. Kurazuna doesn’t send the command that tells the server which space is no longer in use (UNMAP, also known as TRIM). In addition, the space freed by deleting files isn’t passed from macOS to Kurazuna through the disk image that Kurazuna uses. If you keep deleting and writing files, the used space on the server can keep growing even while your Mac shows plenty of free space. Check the used and free space of the server’s storage pool with the server’s own management tools.
+
+This section is based on how Kurazuna works, on a report from a user of an iSCSI target other than tgt and LIO, and on a check on a Mac that used a disk image alone. It isn’t part of the testing described in “What was tested” below.
 
 ### What was tested
 
