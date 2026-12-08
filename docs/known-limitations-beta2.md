@@ -4,6 +4,16 @@
 
 Kurazuna 1.0 beta 2を使う前に、次の制限と推奨を確認してください。ここに書いた動作を確かめた環境は、最後の「試験した範囲」にまとめています。
 
+### 新しいディスクの論理セクタは512バイトに
+
+サーバで新しいディスク（LUN）を作るときは、論理セクタの大きさを512バイトにしてください（サーバの設定では、論理ブロックサイズやブロックサイズと呼ばれることがあります）。ストレージの管理者にディスクの用意を依頼するときは、論理セクタの大きさを512バイトにするよう伝えてください。論理セクタが4096バイトのディスク（4Kセクタのディスク）は、Kurazunaを通して初期化することに対応していません。ほかにも、下の「4Kセクタのディスク」などに書いた制限があります。Kurazunaは、論理セクタが512バイトの新しいディスクを、物理セクタが4096バイトでも512バイトセクタのディスクとして扱います。
+
+多くのサーバでは512バイトがデフォルトです。TrueNASでは、iSCSIウィザードの「Sharing Platform」で「Modern OS」を選ぶと、4Kセクタのディスクになります。ウィザードでは、最初に選ばれている「VMware」のままにするか、「Legacy OS」を選んでください（どちらも512バイトです）。エクステントを個別に追加する場合は、「Logical Block Size」をデフォルトの512のままにしてください。TrueNASを日本語で表示している場合は、バージョンによって、これらの項目が「共有プラットフォーム」「最新のOS」「レガシーOS」「論理ブロックサイズ」と表示されます。
+
+使っているディスクが4Kセクタかどうかは、サーバの管理画面やツールで論理セクタの大きさを見て確かめてください（TrueNASでは、エクステントの「Logical Block Size」）。サーバを管理していない場合は、ストレージの管理者に確かめてもらってください。すでに使っている4Kセクタのディスクは、下の「4Kセクタのディスク」などに書いた制限の範囲で、そのまま使えます。4Kセクタで作った新しいディスクは、データを入れる前に、論理セクタが512バイトのディスクとして作り直してください。すでにデータがあるディスクの論理セクタの大きさは変えないでください。ほかのOSなどでは中身を読めなくなることがあり、Kurazunaでも、4Kセクタのディスクを512バイトに変えると、読み出し専用でのみ接続できるようになることがあります。4Kセクタのディスクのファイルを512バイトセクタのディスクに移すときは、論理セクタが512バイトの新しいディスクを作って、ファイルをコピーしてください。
+
+この節のサーバのデフォルトとTrueNASの設定についての説明は、公開されている資料とソースコードに基づいています。TrueNASでは確かめていません。論理セクタの大きさを変えたディスクについての説明は、Kurazunaのつくりとパーティションマップのしくみに基づくもので、下の「試験した範囲」の試験には含まれません。
+
 ### 新しいディスクにはAPFSを
 
 新しくディスクを用意するときは、APFSでフォーマットしてください。WindowsやLinuxなど、ほかのOSと同じディスクを使う場合はexFATを選んでください。
@@ -100,6 +110,16 @@ Kurazunaは、サーバへの書き込みが失敗したときや、接続を回
 ## English
 
 Before you use Kurazuna 1.0 beta 2, review these limitations and recommendations. The environments in which this behavior was checked are summarized in “What was tested” at the end.
+
+### Use 512-byte logical sectors for new disks
+
+When you create a new disk (LUN) on the server, set its logical sector size to 512 bytes (some servers call this setting the logical block size or block size). If a storage administrator prepares the disk for you, ask for a logical sector size of 512 bytes. Initializing a disk with a logical sector size of 4096 bytes (a disk with 4K sectors) through Kurazuna isn’t supported, and such disks have other limitations described below in “Disks with 4K sectors” and other sections. Kurazuna treats a new disk with 512-byte logical sectors as a disk with 512-byte sectors, even if its physical sector size is 4096 bytes.
+
+Many servers use 512 bytes by default. In TrueNAS, choosing Modern OS as the Sharing Platform in the iSCSI Wizard creates a disk with 4K sectors. In the wizard, keep VMware, which is selected initially, or choose Legacy OS (both use 512 bytes). If you add an extent yourself, leave its Logical Block Size at the default, 512.
+
+To find out whether a disk you already use has 4K sectors, check its logical sector size in the server’s own management tools (in TrueNAS, the extent’s Logical Block Size), or ask your storage administrator. You can keep using a disk with 4K sectors within the limitations described below in “Disks with 4K sectors” and other sections. If you’ve already created a new disk with 4K sectors, create it again with 512-byte logical sectors before you store data on it. Don’t change the logical sector size of a disk that already holds data. Other systems may no longer be able to read the disk, and if a disk with 4K sectors is changed to 512 bytes, Kurazuna may be able to connect it only read-only. To move files from a disk with 4K sectors to a disk with 512-byte sectors, create a new disk with 512-byte logical sectors and copy the files to it.
+
+The server defaults and TrueNAS settings in this section are based on published documentation and source code. They haven’t been checked with TrueNAS. What this section says about disks whose logical sector size was changed is based on how Kurazuna and partition maps work, and isn’t part of the testing described in “What was tested” below.
 
 ### Use APFS for new disks
 
