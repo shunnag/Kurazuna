@@ -23,6 +23,17 @@ Mac OS拡張でフォーマットしたディスクでは、サーバが書き�
 
 **保存の失敗が伝わる時点。** 4KセクタのAPFSとexFATのディスクでは、サーバが書き込みを拒否しても、ファイルへの書き込みや通常の同期（`fsync`）は成功したように見えます。保存に失敗したことがアプリに伝わるのは、アプリがディスクへの完全な同期（`F_FULLFSYNC`）を求めたときだけです。Kurazunaは失敗した書き込みを検出するとそのディスクへの書き込みを止め、ディスクの行に「接続が中断されました」と表示します。このときは、直前に保存したファイルがディスクに残っていない可能性があります。下の「Kurazunaがディスクへの書き込みを止めたとき」の手順で取り出してから接続し直し、ファイルを確かめてください。
 
+**Kurazunaの機能拡張が終了したとき。** 4Kセクタのディスクは、macOSのディスクイメージの補助プロセスを通して接続しています。この接続では、ディスクを扱っているKurazunaのファイルシステム機能拡張が終了したり、その置き場所のボリュームが強制的にマウント解除されたりすると、その後のファイルへの書き込み、通常の同期（`fsync`）、完全な同期（`F_FULLFSYNC`）が成功したと報告されたまま、サーバには何も保存されません。終了の直前に保存したファイルも失われることがあります。macOS 27.3 beta 2での試験では、機能拡張を意図的に終了させた後、書き込みを続けた約20秒の間ずっと成功が報告され、自然には止まりませんでした。Kurazunaを使わない通常のディスクイメージでも、macOS 27.2.1と27.3ベータ版で同じ動作を確かめています。macOS 27.3 Release Candidateでも、Kurazunaを使わない通常のディスクイメージで、成功と報告された書き込みが失われました。このときは約0.5秒後にmacOSがボリュームをマウント解除しましたが、Kurazunaを使った場合にマウント解除されるまでの時間は、まだ確かめていません。512バイトセクタのディスクでは、次の同期が失敗を返しました。通常の使用で機能拡張がどのくらいの頻度で終了するかは確かめていません。Kurazunaを使わないディスクイメージでの確認は、下の「試験した範囲」の試験には含まれません。
+
+このとき、Kurazunaのウインドウに「接続中のディスクを確認」と表示され、ディスクの行には「接続を確認してください」と表示されます。表示が変わるまで、数秒間「接続済み」のままのことがあります。この状態では、「取り出す」や「強制的に取り出す…」では取り出せません。次の手順で取り出してください。
+
+1. アプリで開いている書類があれば、別のディスクに保存します。
+2. ターミナルで `diskutil unmount force "/Volumes/ボリューム名"` を実行します。表示された「diskNsM」の「diskN」の部分を使って、続けて `diskutil eject diskN` を実行します。ボリュームがすでにマウント解除されている場合は、代わりに `hdiutil info` を実行し、「Disk.img」の行の下に表示された「/dev/diskN」の「diskN」を使って `diskutil eject diskN` を実行します（この場合の手順は確かめていません）。
+3. Kurazunaのウインドウで「もう一度確認」をクリックしてから、ディスクに接続し直します。
+4. 機能拡張が終了する前後に保存したファイルを確かめます。
+
+この手順は、macOS 27.3 beta 2で、APFSのボリュームが1つのディスクでだけ確かめています。
+
 **消去、パーティション作成、初期化。** beta 2では、4Kセクタのディスクの消去、パーティション作成、初期化をKurazunaを通して行うことには対応していません。試験で `diskutil` やディスクユーティリティを使って消去とパーティション作成を行うと、Kurazunaはパーティションマップやフォーマットの変更を止め、ディスクへの書き込みを停止しました。APFSのディスクを消去したりパーティションを作成したりすると、変更が止まる前に既存のボリュームが削除され、サーバのディスクにボリュームは残りませんでした。`diskutil` やディスクユーティリティは完了や成功と表示することがあり、その後もMacにはボリュームが表示されて書き込めるように見えますが、サーバには何も保存されていません。このようになった場合は、ディスクを強制的に取り出してください。消去したディスクに接続し直すと、ディスクユーティリティで初期化するよう案内が表示されますが、4Kセクタのディスクではこの操作に対応していません。
 
 - ディスクの中身を消したい場合は、ボリューム内のファイルを削除してください。
@@ -108,6 +119,17 @@ For disks that hold important data, we recommend moving the files to a new APFS 
 Kurazuna can write to a disk with 4K sectors only when the disk uses a GUID partition map and every volume is APFS or ExFAT. A disk that also has an EFI system partition can be written to; the EFI system partition isn’t mounted. Other disks with 4K sectors can be connected only read-only (choose Connect Read-Only from the Connect menu).
 
 **When a failed save is reported.** On APFS and ExFAT disks with 4K sectors, writing to a file and an ordinary sync (`fsync`) can appear to succeed even when the server refuses the write. An app learns that the save failed only when it asks for a full sync to the disk (`F_FULLFSYNC`). When Kurazuna detects the failed write, it stops writing to the disk and shows “Connection interrupted” in the disk’s row. The most recently saved files may then be missing from the disk. Eject the disk as described in “When Kurazuna stops writing to a disk” below, connect it again and check the files.
+
+**If Kurazuna’s extension ends.** Disks with 4K sectors are attached through macOS’s disk image helper process. On this attachment, if Kurazuna’s file system extension that serves the disk ends, or the volume holding the disk is forcibly unmounted, later writes to files, ordinary syncs (`fsync`) and full syncs (`F_FULLFSYNC`) continue to report success while nothing is saved to the server. Files saved just before the extension ended can be lost too. In testing on macOS 27.3 beta 2, after the extension was ended on purpose, success was reported for the whole 20 seconds or so that writing continued, and it didn’t stop by itself. The same behavior was confirmed with ordinary disk images without Kurazuna on macOS 27.2.1 and the macOS 27.3 beta. On the macOS 27.3 Release Candidate, writes reported as successful were also lost with ordinary disk images without Kurazuna. There, macOS unmounted the volume after about half a second; how long the volume stays mounted when Kurazuna is used hasn’t been checked yet. On disks with 512-byte sectors, the next sync reported the failure. How often the extension ends in normal use hasn’t been measured. The checks with ordinary disk images without Kurazuna aren’t part of the testing described in “What was tested” below.
+
+The Kurazuna window then shows “Check Connected Disks”, and the disk’s row shows “Check this connection”. The row can still show “Connected” for a few seconds. In this state, Eject and Force Eject… can’t eject the disk. Eject it as follows:
+
+1. Save any open documents to another disk.
+2. In Terminal, run `diskutil unmount force "/Volumes/volume name"`. Using the “diskN” part of the “diskNsM” it reports, then run `diskutil eject diskN`. If the volume is already unmounted, run `hdiutil info` instead, find the “/dev/diskN” listed below the line for “Disk.img”, and run `diskutil eject diskN` (this case hasn’t been tested).
+3. In the Kurazuna window, click Check Again, then connect to the disk again.
+4. Check the files saved shortly before and after the extension ended.
+
+This procedure was checked only on macOS 27.3 beta 2, on disks with a single APFS volume.
 
 **Erasing, partitioning and initializing.** In beta 2, erasing, partitioning or initializing a disk with 4K sectors through Kurazuna isn’t supported. When a disk was erased or partitioned with `diskutil` or Disk Utility in testing, Kurazuna stopped the change to the partition map or format and stopped writing to the disk. When an APFS disk was erased or partitioned, its existing volumes were deleted before the change was stopped, and no volume remained on the server’s disk. `diskutil` and Disk Utility can still report that the operation finished or succeeded, and your Mac may still show a volume that appears writable, although nothing is stored on the server. If this happens, force eject the disk. When you connect an erased disk again, you’re asked to initialize it in Disk Utility, which isn’t supported for disks with 4K sectors.
 
