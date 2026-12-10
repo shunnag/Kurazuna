@@ -95,12 +95,18 @@ actor ReservationTarget: SendAdmissionTransport {
     private(set) var logoutRequests = 0
     private(set) var isClosed = false
     private(set) var closeCalls = 0
+    /// Answers advertise MaxCmdSN 1024, or with `narrowWindow` ExpCmdSN (room for the next
+    /// command only) from the login on, and ExpCmdSN − 1 (a closed window) once `closeWindow()`
+    /// was called. An initiator never lowers MaxCmdSN, so a window that is to close starts narrow.
+    private let narrowWindow: Bool
+    private var windowClosed = false
 
     init(
         store: IntentFixture, fault: Fault = .none, dropAction: UInt8? = nil,
         maximumTransferBlocks: UInt32 = 0, writeProtected: Bool = false,
-        changeCapacity: Bool = false
+        changeCapacity: Bool = false, narrowWindow: Bool = false
     ) {
+        self.narrowWindow = narrowWindow
         self.store = store
         self.fault = fault
         self.dropAction = dropAction
@@ -131,6 +137,7 @@ actor ReservationTarget: SendAdmissionTransport {
         externalFenceReleased = fence
     }
     func hasReservation() -> Bool { holder }
+    func closeWindow() { windowClosed = true }
 
     func send(
         _ data: Data, whileAdmitted: @escaping @Sendable (_ submit: () -> Void) throws -> Void
@@ -150,11 +157,21 @@ actor ReservationTarget: SendAdmissionTransport {
     }
 
     func send(_ data: Data) async throws {
+        // A send unit carries several Data-Out frames: take them one at a time.
+        for frame in try FrameSplitter.rawFrames(data, digests: DigestPolicy()) {
+            try await takeFrame(frame)
+        }
+    }
+
+    private func takeFrame(_ data: Data) async throws {
         let bytes = Array(data)
         let opcode = bytes[0] & 0x3F
         if opcode == 3 {
             loginRequests.append(Data(bytes.dropFirst(48)))
-            queue.append(try loginFixtures(normal: true)[login])
+            var answer = Array(try loginFixtures(normal: true)[login])
+            // The Login answers carry ExpCmdSN 1.
+            if narrowWindow { answer.put(UInt32(1), at: 32) }
+            queue.append(Data(answer))
             login += 1
         } else if opcode == 1 {
             let cdb = Array(bytes[32..<48])
@@ -325,7 +342,7 @@ actor ReservationTarget: SendAdmissionTransport {
         bytes.put(tag, at: 16)
         bytes.put(stat, at: 24)
         bytes.put(exp, at: 28)
-        bytes.put(UInt32(1024), at: 32)
+        bytes.put(narrowWindow ? (windowClosed ? exp &- 1 : exp) : UInt32(1024), at: 32)
         return bytes
     }
     private func response(

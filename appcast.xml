@@ -6,15 +6,15 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <link>https://github.com/shunnag/Kurazuna/releases</link>
     <description>Kurazuna software updates</description>
     <item>
-      <title>Kurazuna 1.0 beta 2</title>
-      <pubDate>Sat, 28 Nov 2026 22:10:22 +0000</pubDate>
-      <sparkle:version>360</sparkle:version>
-      <sparkle:shortVersionString>1.0 beta 2</sparkle:shortVersionString>
-      <sparkle:minimumSystemVersion>27.2.1</sparkle:minimumSystemVersion>
-      <enclosure url="https://github.com/shunnag/Kurazuna/releases/download/v1.0-beta.2/Kurazuna-1.0-beta.2.zip" length="8046636" type="application/octet-stream" sparkle:edSignature="xz+IpZdVOIuEbsut89zCWKMYTpTysXMThWJTpdY2/iC0Xf37Duim4ug23pmif7konkX/NUDjtrXq5HIWlvYtDw=="></enclosure>
+      <title>Kurazuna 1.0 beta 3</title>
+      <pubDate>Thu, 10 Dec 2026 05:30:05 +0000</pubDate>
+      <sparkle:version>380</sparkle:version>
+      <sparkle:shortVersionString>1.0 beta 3</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>27.3</sparkle:minimumSystemVersion>
+      <enclosure url="https://github.com/shunnag/Kurazuna/releases/download/v1.0-beta.3/Kurazuna-1.0-beta.3.zip" length="8115206" type="application/octet-stream" sparkle:edSignature="N4I4a2mNSWg5PSdhR188vKalKzdeIFbPKl8w3d8mFdDpvnBIC0G+MrcoMgn3RVbn5gKoVWMs4fEUwyMjMyY0Cg=="></enclosure>
     </item>
   </channel>
 </rss><!-- sparkle-signatures:
-edSignature: IGfZWfsSDx8zLxvohneaetR5OFFRQWMQ+nP3+oYRP6asM66Aeihd7B1JadwtaoZ+rC1HMMH5CY03QWyx+4vNBw==
-length: 1157
+edSignature: JuyzYWWKXj7NZiKTTWSn37LU8vf7fz6pCTWU2HLq+Ed/TZoN3+vX8A6isOAiGhvt7Bi69DeDzxnFbjf7Sox+DA==
+length: 1155
 -->

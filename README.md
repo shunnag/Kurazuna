@@ -2,15 +2,15 @@
 
 [日本語](README.ja.md)
 
-Kurazuna (蔵綱, *kurazuna*) is an iSCSI initiator for Apple silicon Macs running macOS 27.2.1 or later. Connect a disk on your storage server and use it in Finder or Disk Utility. The bundled FSKit extension runs in user space.
+Kurazuna (蔵綱, *kurazuna*) is an iSCSI initiator for Apple silicon Macs running macOS 27.3 or later. Connect a disk on your storage server and use it in Finder or Disk Utility. The bundled FSKit extension runs in user space. Kurazuna can’t be used on earlier versions of macOS. Until the final release of macOS 27.3 is available, use the macOS 27.3 Release Candidate. If you can’t update to macOS 27.3, you can use [1.0 beta 2](https://github.com/shunnag/Kurazuna/releases/tag/v1.0-beta.2), which runs on macOS 27.2.1 or later.
 
-Download **Kurazuna-1.0-beta.2.zip** from [GitHub Releases](https://github.com/shunnag/Kurazuna/releases/tag/v1.0-beta.2), open the ZIP, then use Finder to drag Kurazuna into Applications before opening it. To move it later, eject connected disks, quit Kurazuna, move the app in Finder, and open it from the new folder. If macOS still selects another copy, click **Use This Copy**. If asked, turn Kurazuna on in **File System Extensions**.
+Download **Kurazuna-1.0-beta.3.zip** from [GitHub Releases](https://github.com/shunnag/Kurazuna/releases/tag/v1.0-beta.3), open the ZIP, then use Finder to drag Kurazuna into Applications before opening it. To move it later, eject connected disks, quit Kurazuna, move the app in Finder, and open it from the new folder. If macOS still selects another copy, click **Use This Copy**. If asked, turn Kurazuna on in **File System Extensions**.
 
-[Release notes](docs/release-notes-1.0-beta2.md) · [Known limitations and recommendations](docs/known-limitations-beta2.md)
+[Release notes](docs/release-notes-1.0-beta3.md) · [Known limitations and recommendations](docs/known-limitations-beta3.md)
 
 ![Kurazuna Preview with sample disks connected, reconnecting, and available to connect](docs/images/disks-en.jpg)
 
-Starting with build 203 of beta 1, Kurazuna automatically checks for and downloads signed updates. Choose **Kurazuna → Check for Updates…** to check now, or change automatic updates in Settings. Eject all connected disks before you update. The servers you added and their CHAP credentials keep working. Beta 2 can’t be installed on macOS earlier than 27.2.1. If you have build 202, eject your disks and quit Kurazuna before replacing the app with this download once.
+Beta 2, and beta 1 if its Kurazuna menu has **Check for Updates…**, automatically check for and download signed updates. Choose **Kurazuna → Check for Updates…** to check now, or change automatic updates in Settings. Eject all connected disks before you update. In testing of the update from beta 1 to beta 2, the servers you added and their CHAP credentials kept working. Beta 3 can’t be installed on macOS earlier than 27.3. If you use the first beta 1, whose Kurazuna menu has no Check for Updates… command, eject your disks and quit Kurazuna before replacing the app with this download once (on macOS 27.3 or later; on earlier versions, use the beta 2 download).
 
 ## Connect a disk
 
@@ -39,7 +39,7 @@ Build 202 recovered from a five-minute outage and passed a check of the data on 
 
 ## Development
 
-Use Xcode with the macOS 27 SDK and XcodeGen. Run `make build`, `make test`, and `make lint` for the Swift package, or `make app-build-release` for the app and its extension. See [building and testing](docs/building.md) for signing and real-target tests.
+Use Xcode with the macOS 27.3 SDK and XcodeGen. Run `make build`, `make test`, and `make lint` for the Swift package, or `make app-build-release` for the app and its extension. See [building and testing](docs/building.md) for signing and real-target tests.
 
 ## License
 

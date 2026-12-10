@@ -1,0 +1,35 @@
+{
+  "arguments" : [
+    "512",
+    "false"
+  ],
+  "connections" : [
+    {
+      "connection" : 0,
+      "events" : [
+        "> Login I T csg=0 nsg=1 tsih=0 cid=0 itt=t0 cmdSN=+0 expStatSN=+0 dsl=109 keys=InitiatorName,SessionType,AuthMethod,TargetName",
+        "< Login-Response T csg=0 nsg=1 itt=t0 status=0x00/0x00 dsl=39 keys=AuthMethod,TargetPortalGroupTag",
+        "> Login I T csg=1 nsg=3 tsih=0 cid=0 itt=t0 cmdSN=+0 expStatSN=+1 dsl=299 keys=HeaderDigest,DataDigest,MaxRecvDataSegmentLength,MaxConnections,InitialR2T,ImmediateData,MaxBurstLength,FirstBurstLength,MaxOutstandingR2T,DataPDUInOrder,DataSequenceInOrder,ErrorRecoveryLevel,DefaultTime2Wait,DefaultTime2Retain",
+        "< Login-Response T csg=1 nsg=3 itt=t0 status=0x00/0x00 dsl=282 keys=HeaderDigest,DataDigest,MaxRecvDataSegmentLength,MaxConnections,InitialR2T,ImmediateData,MaxBurstLength,FirstBurstLength,MaxOutstandingR2T,DataPDUInOrder,DataSequenceInOrder,ErrorRecoveryLevel,DefaultTime2Wait,DefaultTime2Retain",
+        "> SCSI-Command F W attr=SIMPLE lun=0 itt=t1 edtl=1024 cmdSN=+0 expStatSN=+2 cdb=2a000000000000000200000000000000 dsl=0",
+        "< R2T lun=0 itt=t1 ttt=x0 r2tSN=0 offset=0 length=1024",
+        "> Data-Out F lun=0 itt=t1 ttt=x0 expStatSN=+2 dataSN=0 offset=0 dsl=1024 hash=e75809e0d15667ce",
+        "< SCSI-Response response=0x00 status=0x00 itt=t1 dsl=0",
+        "> SCSI-Command F W attr=SIMPLE lun=0 itt=t2 edtl=1024 cmdSN=+1 expStatSN=+3 cdb=2a000000000200000200000000000000 dsl=0",
+        "< R2T lun=0 itt=t2 ttt=x0 r2tSN=0 offset=0 length=1024",
+        "> Data-Out F lun=0 itt=t2 ttt=x0 expStatSN=+3 dataSN=0 offset=0 dsl=1024 hash=e75809e0d15667ce",
+        "< SCSI-Response response=0x00 status=0x00 itt=t2 dsl=0",
+        "> SCSI-Command F W attr=SIMPLE lun=0 itt=t3 edtl=512 cmdSN=+2 expStatSN=+4 cdb=2a000000000400000100000000000000 dsl=0",
+        "< R2T lun=0 itt=t3 ttt=x0 r2tSN=0 offset=0 length=512",
+        "> Data-Out F lun=0 itt=t3 ttt=x0 expStatSN=+4 dataSN=0 offset=0 dsl=512 hash=2ea16988ca9a3b97",
+        "< SCSI-Response response=0x00 status=0x00 itt=t3 dsl=0",
+        "> Logout I reason=0 cid=0 itt=t4 cmdSN=+3 expStatSN=+5",
+        "< Logout-Response response=0x00 itt=t4",
+        "# close"
+      ],
+      "target" : 0
+    }
+  ],
+  "format" : 1,
+  "test" : "RemoteDiskSplitWriteTests/splitWriteHealthyControl(_:_:)"
+}

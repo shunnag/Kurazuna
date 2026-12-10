@@ -58,12 +58,14 @@ final class ReservedTerminalSynchronization: Sendable {
 /// until the write callback that sent it has sent everything again and flushed it within one
 /// epoch (`supersede`). Any doubt leaves the disk dirty, which costs one SYNCHRONIZE CACHE. A
 /// disk that has sent nothing since opening holds nothing of ours in the target's cache, so
-/// it starts clean.
+/// it starts clean; likewise a generation whose command was withdrawn unsent (`withdraw`).
 final class SynchronizationCoverage: Sendable {
     private struct Pending: Sendable {
         let generation: UInt64
         let epoch: UInt64
         var superseded = false
+        /// Its command was withdrawn before its stamping turn (`withdraw`): covered as it is.
+        var withdrawn = false
     }
     private struct State: Sendable {
         var issued: UInt64 = 0
@@ -77,12 +79,14 @@ final class SynchronizationCoverage: Sendable {
         var good: (captured: UInt64, epoch: UInt64)?
 
         mutating func advance() {
-            guard let good, !overflowed else { return }
+            guard !overflowed else { return }
             var mark = clean
             for entry in pending {
-                guard entry.generation <= good.captured,
-                    entry.superseded || entry.epoch == good.epoch
-                else { break }
+                if !entry.withdrawn {
+                    guard let good, entry.generation <= good.captured,
+                        entry.superseded || entry.epoch == good.epoch
+                    else { break }
+                }
                 mark = entry.generation
             }
             clean = max(clean, mark)
@@ -129,6 +133,19 @@ final class SynchronizationCoverage: Sendable {
             if value.good.map({ captured >= $0.captured }) ?? true {
                 value.good = (captured, epoch)
             }
+            value.advance()
+        }
+    }
+
+    /// The command that began `generation` was withdrawn before its stamping turn (`NotIssued`,
+    /// §10.2 (vi)): its Command PDU never reached the transport, so it left nothing in the
+    /// target's cache, in any epoch, and needs no flush. Invariant: only such a command is
+    /// withdrawn; one that may have reached the target stays dirty until a flush covers it.
+    func withdraw(_ generation: UInt64) {
+        state.withLock { value in
+            guard let index = value.pending.firstIndex(where: { $0.generation == generation })
+            else { return }
+            value.pending[index].withdrawn = true
             value.advance()
         }
     }
@@ -345,6 +362,9 @@ public final class RemoteDisk: Sendable {
                         self.recordMutationFailure(
                             error, trace: trace, originatingAttempt: attempt,
                             operation: .write, sequence: sequence)
+                        // Withdrawn before its stamping turn (§10.2 (vi)): it never reached the
+                        // target, so the disk isn't stopped; the caller sees the cancellation.
+                        if let withdrawn = error as? NotIssued { throw withdrawn.reason }
                         await self.connection.failStop(error)
                         throw error
                     }
@@ -1006,7 +1026,7 @@ public final class RemoteDisk: Sendable {
         }
         return try await executeRetryingUnexecuted(
             command, output: output, tracking: tracking, priorRefusals: priorRefusals,
-            expectedEpoch: expectedEpoch, deviceChanged: deviceChanged)
+            expectedEpoch: expectedEpoch, context: .disk(command), deviceChanged: deviceChanged)
     }
 
     /// READ (10, 16) and SYNCHRONIZE CACHE (10, 16).
@@ -1070,9 +1090,11 @@ public final class RemoteDisk: Sendable {
     /// A failed READ waits like BUSY before it is sent again. The connection a target drops
     /// right after failing it is lost by then, so the READ waits for the reconnection, as any
     /// command does, instead of reaching the old connection again.
+    ///
+    /// `context` goes with every attempt (A1).
     private func executeRetryingUnexecuted(
         _ command: SCSICommand, output: Data, tracking coverage: SynchronizationCoverage?,
-        priorRefusals: Int, expectedEpoch: UInt64? = nil,
+        priorRefusals: Int, expectedEpoch: UInt64? = nil, context: IssueContext?,
         deviceChanged: (any Error) -> Void
     ) async throws -> SCSIResult {
         var window: (end: Duration, epoch: UInt64)?
@@ -1080,10 +1102,16 @@ public final class RemoteDisk: Sendable {
         while true {
             do {
                 return try await connection.execute(
-                    command, output: output, tracking: coverage, expectedEpoch: expectedEpoch)
+                    command, output: output, tracking: coverage, expectedEpoch: expectedEpoch,
+                    context: context)
             } catch var smaller as RecoveringSession.TransferLimit {
                 smaller.priorRefusals = attempt - 1
                 throw smaller
+            } catch let withdrawn as NotIssued {
+                // Withdrawn before its stamping turn (§10.2 (vi)): this attempt wasn't sent and
+                // the connection is intact. Nothing is retried, and the caller sees the reason,
+                // the cancellation, as before.
+                throw withdrawn.reason
             } catch {
                 guard let condition = Self.unexecuted(error, command: command),
                     await connection.admitsCommands

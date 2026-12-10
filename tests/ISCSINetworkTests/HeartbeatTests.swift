@@ -44,6 +44,13 @@ private actor InteractiveTransport: ByteTransport {
     }
 
     func send(_ data: Data) async throws {
+        // A send unit carries several Data-Out frames: take them one at a time.
+        for frame in try FrameSplitter.rawFrames(data, digests: DigestPolicy()) {
+            try await takeFrame(frame)
+        }
+    }
+
+    private func takeFrame(_ data: Data) async throws {
         guard !isClosed else { throw ProtocolError.connectionClosed }
         var decoder = try PDUDecoder(maximumDataLength: 1_048_576)
         let pdus = try decoder.append(data)

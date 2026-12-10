@@ -3,7 +3,7 @@
 import Foundation
 import PackageDescription
 
-// The product supports macOS 27.2.1 or later on Apple silicon. The data-cache diagnostic
+// The product supports macOS 27.3 or later on Apple silicon. The data-cache diagnostic
 // remains an explicit opt-in; production keeps the OpenCloseOperations contract.
 let cacheDiagnostic = ProcessInfo.processInfo.environment["ISCSI_FSKIT_CACHE_DIAGNOSTIC"] == "1"
 let cacheDiagnosticSettings: [SwiftSetting] =
@@ -13,7 +13,7 @@ let ioDiagnosticSettings: [SwiftSetting] = ioDiagnostic ? [.define("ISCSI_IO_DIA
 
 let package = Package(
     name: "Kurazuna",
-    platforms: [.macOS("27.2.1")],
+    platforms: [.macOS("27.3")],
     products: [
         .library(name: "ISCSICore", targets: ["ISCSICore"]),
         .library(name: "ISCSINetwork", targets: ["ISCSINetwork"]),
@@ -22,7 +22,11 @@ let package = Package(
         .executable(name: "iscsi", targets: ["ISCSIControl"]),
     ],
     targets: [
-        .target(name: "ISCSICore", path: "src/ISCSICore", swiftSettings: ioDiagnosticSettings),
+        .target(
+            name: "ISCSICore", dependencies: ["ISCSICRC32C"], path: "src/ISCSICore",
+            swiftSettings: ioDiagnosticSettings),
+        // Header-only: the Armv8 CRC32C instructions behind ISCSICore's digests.
+        .systemLibrary(name: "ISCSICRC32C", path: "src/ISCSICRC32C"),
         .target(name: "ISCSINetwork", dependencies: ["ISCSICore"], path: "src/ISCSINetwork"),
         .executableTarget(
             name: "ISCSIControl", dependencies: ["ISCSICore", "ISCSINetwork"],
@@ -36,7 +40,8 @@ let package = Package(
             dependencies: [
                 "ISCSINetwork", "ISCSICore", "ISCSIFSBridge", "ISCSIPlatform", "GPTMediaFixtures",
             ],
-            path: "tests/ISCSINetworkTests", swiftSettings: cacheDiagnosticSettings),
+            path: "tests/ISCSINetworkTests", exclude: ["GoldenTraces"],
+            swiftSettings: cacheDiagnosticSettings),
         .executableTarget(
             name: "TCPTransportObservationProbe", dependencies: ["ISCSICore", "ISCSINetwork"],
             path: "tests/TCPTransportObservationProbe"),

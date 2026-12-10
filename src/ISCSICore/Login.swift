@@ -8,10 +8,13 @@ public struct LoginConfiguration: Sendable {
     /// The leading login selects the session's initial CmdSN. All UInt32 values are valid.
     public let initialCommandSequenceNumber: UInt32
     public let receiveSegmentLength = 262_144
+    /// How many tasks a session built from this configuration may admit. Not a login key.
+    public let concurrency: IOConcurrency
 
     public init(
         initiatorName: String, targetName: String? = nil, credentials: CHAPCredentials? = nil,
-        isid: [UInt8]? = nil, initialCommandSequenceNumber: UInt32 = 1
+        isid: [UInt8]? = nil, initialCommandSequenceNumber: UInt32 = 1,
+        concurrency: IOConcurrency = .serial
     ) throws {
         for name in [initiatorName, targetName].compactMap({ $0 }) {
             try Self.validateName(name)
@@ -25,6 +28,7 @@ public struct LoginConfiguration: Sendable {
         self.credentials = credentials
         self.isid = identifier
         self.initialCommandSequenceNumber = initialCommandSequenceNumber
+        self.concurrency = concurrency
     }
 
     public static func validateName(_ name: String) throws {

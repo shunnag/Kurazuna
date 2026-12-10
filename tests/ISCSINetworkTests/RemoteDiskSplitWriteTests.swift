@@ -26,6 +26,9 @@ private actor SplitWriteTarget: ByteTransport {
     private(set) var logouts = 0
     private(set) var failureReturned = false
     var secondStatusIsHeld: Bool { held != nil }
+    /// The wire trace of the test case that made this target, if it records one
+    /// (GoldenTrace.swift).
+    private let tap = WireTap.make()
 
     init(blockSize: Int, failure: UInt8?) throws {
         self.blockSize = blockSize
@@ -35,6 +38,15 @@ private actor SplitWriteTarget: ByteTransport {
     }
 
     func send(_ bytes: Data) throws {
+        // A send unit carries several Data-Out frames: take them one at a time.
+        let frames = try FrameSplitter.rawFrames(bytes, digests: DigestPolicy())
+        for (position, frame) in frames.enumerated() {
+            tap?.initiator(frame, continuingSend: position > 0, refused: closed)
+            try takeFrame(frame)
+        }
+    }
+
+    private func takeFrame(_ bytes: Data) throws {
         guard !closed else { throw ProtocolError.connectionClosed }
         var decoder = try PDUDecoder(maximumDataLength: 8192)
         let pdus = try decoder.append(bytes)
@@ -122,6 +134,7 @@ private actor SplitWriteTarget: ByteTransport {
     }
 
     func close() {
+        if !closed { tap?.mark("close") }
         closed = true
         reader?.resume()
         reader = nil
@@ -149,6 +162,7 @@ private actor SplitWriteTarget: ByteTransport {
     }
 
     private func enqueue(_ bytes: Data) {
+        tap?.target(bytes)
         input.append(bytes)
         reader?.resume()
         reader = nil
@@ -202,7 +216,7 @@ private func splitWriteDisk(
     return (disk, session)
 }
 
-@Test(arguments: [512, 4096], [false, true])
+@Test(.goldenTrace, arguments: [512, 4096], [false, true])
 private func splitWriteHealthyControl(_ blockSize: Int, _ unaligned: Bool) async throws {
     let target = try SplitWriteTarget(blockSize: blockSize, failure: nil)
     let (disk, session) = try await splitWriteDisk(target, blockSize: blockSize)
@@ -231,7 +245,7 @@ private func splitWriteHealthyControl(_ blockSize: Int, _ unaligned: Bool) async
 }
 
 // BUSY reports an unexecuted command and is retried first; RemoteDiskRetryTests covers it.
-@Test(arguments: [512, 4096], [UInt8(2), 0x18])
+@Test(.goldenTrace, arguments: [512, 4096], [UInt8(2), 0x18])
 private func rejectedSecondWriteStopsConcurrentDiskIO(_ blockSize: Int, _ status: UInt8)
     async throws
 {

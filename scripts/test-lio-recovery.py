@@ -860,8 +860,7 @@ class RecoveryWireAudit(lio.WireAudit):
     # Transport stalls (R13)
 
     STALL_KINDS = ("datain", "response", "dataout")
-    # `dataout` cuts only a burst of this many bytes or more (the product's MaxBurstLength), so
-    # that what the initiator still has to send exceeds what the clamped buffers hold.
+    # Cut only bursts large enough that the unsent data exceeds the clamped buffers.
     DATAOUT_MINIMUM_BURST = 262144
     # The cut forwards at most this much of the Data-Out's data (half of a shorter segment).
     # LIO took the whole 256 KiB burst as one Data-Out; cut at half (20261116-185051), the
@@ -2714,10 +2713,10 @@ class Harness:
         return result
 
 
-# R13-dataout's forwarder sockets toward the initiator. Without them the loopback kernel takes
-# in more than a Data-Out burst can be, so the initiator's sends never block: measured on this
-# Mac (2026-11-16) with plain sockets, 278,188 to 359,704 B before the sender blocked, and an
-# NWConnection sender finished a whole 262,144 B burst; a 256 KiB burst is at most 263,936 B
+# R13-dataout's forwarder sockets toward the initiator. Without them the loopback kernel held
+# more than the 256 KiB test burst. On this Mac (2026-11-16), plain sockets took 278,188 to
+# 359,704 B before the sender blocked, and an NWConnection sender finished a whole 262,144 B
+# burst. A 256 KiB burst in that test was at most 263,936 B
 # on the wire. A listener's SO_RCVBUF of 1 to 48 KiB became 116,696 B at accept (52 and
 # 56 KiB became 120,720 and 124,744 B, 60 KiB 64,384 B), and with loopback's 16 KiB segments
 # the forwarder's queue reached 123,008 to 196,332 B whatever SO_RCVBUF was; with a smaller
@@ -4047,7 +4046,7 @@ def scenario_r13(c, variant):
     initiator's side; LIO may close its own side meanwhile (for example its DataOut timeout
     for an R2T whose data it never gets), which the initiator never sees.
 
-    Expected, from the code at ae55ae2:
+    Expected, from the code as of 2026-11-13:
     - ISCSISession's receiver calls TCPTransport.receive with waitingForActivity = false while
       its decoder is not at a frame boundary (readContext), so this receive carries the
       transport's operation deadline (TCPTransport.operation, on its DeadlineTimer). The
@@ -4065,19 +4064,17 @@ def scenario_r13(c, variant):
     - The 30 s command deadline (ISCSISession.withDeadline) would end it at about 30 s
       instead; the idle heartbeat (10 s, 5 s timeout) doesn't run while a command is in flight.
 
-    `dataout` cuts the initiator's first Data-Out for an R2T that solicits a whole burst
-    (256 KiB, the most the product negotiates) of a WRITE, after its header (and header
-    digest) and at most 4 KiB of its data, and from then on reads nothing from the initiator.
-    It runs with ClampedForwarder, without which the loopback kernel takes in more than a
-    burst. After arming, the probe writes DATAOUT_WRITE_BYTES to a new file with F_FULLFSYNC,
+    `dataout` cuts the first Data-Out for an R2T that solicits at least 256 KiB of a WRITE.
+    It forwards the header, header digest if present, and at most 4 KiB of data, then stops
+    reading from the initiator. It uses ClampedForwarder to limit loopback buffering.
+    After arming, the probe writes DATAOUT_WRITE_BYTES to a new file with F_FULLFSYNC,
     whose WRITEs (up to 1 MiB each) solicit whole bursts.
 
     Expected for `dataout`, from the same code: with InitialR2T Yes, ImmediateData No and
     MaxOutstandingR2T 1 the initiator sends Data-Out only for an R2T, at most MaxBurstLength
-    (at most 262,144 B, LoginNegotiation) per R2T, and one command at a time
-    (executeCommand's inFlight), so a larger write only adds bursts, never a larger unsent
-    remainder. ISCSISession.sendData sends each Data-Out (at most the target's declared
-    MaxRecvDataSegmentLength; with this LIO target a whole 256 KiB burst went as one Data-Out
+    (up to the initiator's 1 MiB offer) per R2T, and one command at a time
+    (executeCommand's inFlight). ISCSISession.sendData sends each Data-Out (at most the target's
+    declared MaxRecvDataSegmentLength; with this LIO target a whole 256 KiB burst went as one Data-Out
     in 20261116-185051, so one send) through sendFrame and TCPTransport.send, which is
     TCPTransport.operation with waitingForActivity false: each send has its own 15 s
     deadline from its call and completes when Network.framework reports .contentProcessed.

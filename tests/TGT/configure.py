@@ -6,6 +6,7 @@ CHAP values are public, disposable test fixtures.
 """
 
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,38 @@ import uuid
 
 from digest_policy import configure_target, parse_policy, verify_target
 import geometry_fixture
+
+
+# setup-fault-4kn and setup-high-4kn belong to the private harnesses, which stage their modules
+# beside this script. The public tree has neither storage_fault nor high_capacity_fixture; its
+# operations need neither.
+def guest_module(name, action):
+    """The module `name`, which only the private harnesses stage beside this script. Without it,
+    `action` stops here with one line naming the module, before anything on disk changes."""
+    try:
+        return importlib.import_module(name)
+    except ModuleNotFoundError as error:
+        if error.name != name:
+            raise
+        sys.exit(f"configure.py: {action} needs the module {name}, which only the private harnesses provide")
+
+
+def unmount_fault_fs(base):
+    """Unmounts the private fault fixture's filesystem with storage_fault. Without that module the
+    same guarded unmount runs here, so that removing the export still completes."""
+    try:
+        storage_fault = importlib.import_module("storage_fault")
+    except ModuleNotFoundError as error:
+        if error.name != "storage_fault":
+            raise
+    else:
+        storage_fault.unmount(base)
+        return
+    mountpoint = base / "fault-fs"
+    source = subprocess.check_output(["findmnt", "-n", "-M", mountpoint, "-o", "SOURCE"], text=True).strip()
+    assert source == "kurazuna-storage-fault", "fault-fs is not the fault fixture's filesystem"
+    subprocess.run(["umount", "--", mountpoint], check=True)
+    mountpoint.rmdir()
 
 
 def sync_entry(path):
@@ -66,6 +99,11 @@ def main():
     assert os.geteuid() == 0
     assert re.fullmatch(r"iscsi-fskit-tgt-[0-9a-f]{12}", name)
     assert str(uuid.UUID(nonce)) == nonce
+    # Checked before anything on disk changes, so that a refused operation leaves nothing behind.
+    if action == "setup-fault-4kn":
+        storage_fault = guest_module("storage_fault", action)
+    elif action == "setup-high-4kn":
+        high_capacity_fixture = guest_module("high_capacity_fixture", action)
     base = Path("/var/tmp") / name
     staging = Path("/tmp") / name
     assert staging.is_dir() and not staging.is_symlink()
@@ -170,7 +208,6 @@ def main():
         fault = options.pop() if action == "setup-fault-4kn" else None
         mounted_fault = False
         if fault is not None:
-            import storage_fault
             mounted_fault = fault in storage_fault.MOUNTED_OPERATIONS
         digest, chap, block_size, expected_hash = options
         policy = parse_policy(digest, legacy_single=True)
@@ -178,7 +215,6 @@ def main():
         assert block_size in ("512", "4096")
         assert not state.exists() and not image.exists() and not socket_path.exists()
         if action == "setup-high-4kn":
-            import high_capacity_fixture
             assert block_size == "4096" and expected_hash == "high-4kn-v1"
             high_capacity_fixture.create(image, nonce)
         else:
@@ -285,8 +321,7 @@ def main():
             adm("--mode", "system", "--op", "delete")
             remove_closed_socket(socket_path)
             if (base / "fault-fs").is_mount():
-                import storage_fault
-                storage_fault.unmount(base)
+                unmount_fault_fs(base)
             image.unlink()
             if active.get("replaced"):
                 replacement.unlink()

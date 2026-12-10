@@ -1,0 +1,18 @@
+{
+  "arguments" : [
+
+  ],
+  "connections" : [
+    {
+      "connection" : 0,
+      "events" : [
+        "> Login I T csg=0 nsg=1 tsih=0 cid=0 itt=t0 cmdSN=+0 expStatSN=+0 dsl=109 keys=InitiatorName,SessionType,AuthMethod,TargetName",
+        "< Login-Response T csg=0 nsg=1 itt=t0 status=0x00/0x00 dsl=39 keys=AuthMethod,TargetPortalGroupTag",
+        "# close"
+      ],
+      "target" : 0
+    }
+  ],
+  "format" : 1,
+  "test" : "ReceiveAndSendUnitTests/aTransportReturningMoreThanALoginReceiveAskedForIsMalformed()"
+}

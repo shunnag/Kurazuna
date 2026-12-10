@@ -15,8 +15,8 @@ struct BlockMountResources: Sendable {
         var media: BlockResourceMedia { attachment.media }
     }
     typealias Runner = @Sendable (String, [String], TimeInterval) async throws -> Data
-    /// How long a marker cleanup keeps trying while the unmounted marker is still open
-    /// (REC022). A file system extension instance that loaded the marker for a mount that never
+    /// How long a marker cleanup keeps trying while the unmounted marker is still open.
+    /// A file system extension instance that loaded the marker for a mount that never
     /// completed keeps its device open until it gives the load up: within seconds once the
     /// mount resource is withdrawn, at the latest at its own mount deadline. A marker that is
     /// mounted is never waited for.

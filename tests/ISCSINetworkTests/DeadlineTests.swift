@@ -76,9 +76,10 @@ private actor DeadlineTransport: ByteTransport {
     var hasReply: Bool { reply != nil }
     var hasSender: Bool { sender != nil }
 
-    init(_ mode: Mode) throws {
+    init(_ mode: Mode, maximumBurstLength: Int = 262_144) throws {
         self.mode = mode
-        var logins = try loginFixtures(normal: mode != .discovery)
+        var logins = try loginFixtures(
+            normal: mode != .discovery, maximumBurstLength: maximumBurstLength)
         if mode == .window {
             var final = Array(logins[1])
             final.put(UInt32(0), at: 32)
@@ -88,6 +89,13 @@ private actor DeadlineTransport: ByteTransport {
     }
 
     func send(_ data: Data) async throws {
+        // A send unit carries several Data-Out frames: take them one at a time.
+        for frame in try FrameSplitter.rawFrames(data, digests: DigestPolicy()) {
+            try await takeFrame(frame)
+        }
+    }
+
+    private func takeFrame(_ data: Data) async throws {
         guard !isClosed else { throw ProtocolError.connectionClosed }
         var decoder = try PDUDecoder(maximumDataLength: 1_048_576)
         let pdus = try decoder.append(data)
@@ -256,30 +264,32 @@ private func dataOutAdmissionChecksElapsedTimeBeforeTheTimerRuns(_ elapsed: Int,
     async throws
 {
     let time = ManualSessionTime()
-    let transport = try DeadlineTransport(.write)
+    let transport = try DeadlineTransport(.write, maximumBurstLength: 1_048_576)
     let session = try ISCSISession(
         transport: transport, configuration: configuration(normal: true), clock: time.source)
     try await session.login()
+    // One R2T of 272 KiB: a first send unit of 32 frames (256 KiB), then frame 33 and the F
+    // frame, each alone.
     let operation = Task {
         let command =
             try sixteen
-            ? SCSICommand.write16(lba: 0, blocks: 32, blockSize: 512)
-            : SCSICommand.write10(lba: 0, blocks: 32, blockSize: 512)
+            ? SCSICommand.write16(lba: 0, blocks: 544, blockSize: 512)
+            : SCSICommand.write10(lba: 0, blocks: 544, blockSize: 512)
         return try await session.execute(
             command, lun: LogicalUnit(0),
-            output: Data(repeating: 0xA5, count: 16384))
+            output: Data(repeating: 0xA5, count: 278_528))
     }
     try await awaitDeadlinePhase { await transport.hasSender }
     time.advance(by: .seconds(elapsed))
     await transport.releaseSender()
     if elapsed >= 30 {
         await #expect(throws: ProtocolError.timedOut) { try await operation.value }
-        #expect(await transport.writes.filter { $0.opcode == 5 }.count == 1)
+        #expect(await transport.writes.filter { $0.opcode == 5 }.count == 32)
         #expect(await session.state == .failed)
         #expect(await transport.isClosed)
     } else {
         #expect(try await operation.value.data.isEmpty)
-        #expect(await transport.writes.filter { $0.opcode == 5 }.count == 2)
+        #expect(await transport.writes.filter { $0.opcode == 5 }.count == 34)
         // The completed write's old deadline must not poison the next operation.
         time.advance(by: .seconds(2))
         _ = try await session.execute(.testUnitReady(), lun: LogicalUnit(0))
@@ -358,6 +368,170 @@ private func aReplyRacingItsDeadlineHasOneOutcomeThroughTheSharedTimer(_ elapsed
         // Delivering every timer afterwards cannot fail the completed read.
         time.advance(by: .seconds(2), wakeTimers: true)
         _ = try await session.execute(.testUnitReady(), lun: LogicalUnit(0))
+        #expect(await session.state == .ready)
+    } else {
+        await #expect(throws: ProtocolError.timedOut) { try await operation.value }
+        #expect(await session.state == .failed)
+        #expect(await transport.isClosed)
+    }
+    await session.close()
+    try await awaitDeadlinePhase {
+        timer.pendingCount == 0 && !timer.isArmed && time.pendingCount == 0
+    }
+}
+
+/// I18 (§10.2 (v)): a READ waits 20 seconds for the command window,
+/// then is stamped. Its 30-second command deadline starts in its stamping turn, not when it was
+/// called: a status 25 or 29 seconds after the stamp (45 or 49 after the call) completes it. A
+/// target that stays silent still has the READ end 30 seconds after the stamp, by the deadline
+/// alone, as when it is stamped at once.
+@Test(arguments: [25, 29, 30, 31])
+private func aCommandDeadlineStartsAtItsStampingTurn(_ afterStamp: Int) async throws {
+    let time = ManualSessionTime()
+    let transport = try DeadlineTransport(.window)
+    let session = try ISCSISession(
+        transport: transport, configuration: configuration(normal: true), clock: time.source)
+    try await session.login()
+    let operation = Task {
+        try await session.execute(
+            .read10(lba: 0, blocks: 1, blockSize: 512), lun: LogicalUnit(0))
+    }
+    // Before its stamp the READ is bounded by the wait's own 30 seconds.
+    try await awaitDeadlinePhase {
+        await session.commandWindowWaitingCount == 1 && time.hasSleeper(after: .seconds(30))
+    }
+    time.advance(by: .seconds(20), wakeTimers: true)
+    try await transport.openWindow()
+    try await awaitDeadlinePhase { await transport.hasReply }
+    // The watchdog, asleep until the pre-issue bound, wakes and waits for the command deadline.
+    time.advance(by: .seconds(afterStamp), wakeTimers: true)
+    if afterStamp < 30 {
+        try await awaitDeadlinePhase { time.hasSleeper(after: .seconds(50)) }
+        #expect(await session.state == .ready)
+        try await transport.releaseReply()
+        #expect(try await operation.value.data.count == 512)
+        _ = try await session.execute(.testUnitReady(), lun: LogicalUnit(0))
+        #expect(await session.state == .ready)
+    } else {
+        await #expect(throws: ProtocolError.timedOut) { try await operation.value }
+        #expect(await session.state == .failed)
+        #expect(await transport.isClosed)
+    }
+    #expect(await transport.writes.filter { $0.opcode == 1 }.count == (afterStamp < 30 ? 2 : 1))
+    // No ping of the initiator's own: it probes only an idle session.
+    #expect(await transport.writes.filter { $0.opcode == 0 }.isEmpty)
+    await session.close()
+    try await awaitDeadlinePhase { time.pendingCount == 0 }
+}
+
+/// I18: the wait before the stamping turn has its own bound of 30 seconds. A command whose
+/// window stays closed for 29 seconds is still sent once it opens; at 30 seconds the session
+/// fails with `timedOut` and nothing was sent, as before.
+@Test(arguments: [29, 30])
+private func aWaitBeforeTheStampingTurnHasItsOwnBound(_ waited: Int) async throws {
+    let time = ManualSessionTime()
+    let transport = try DeadlineTransport(.window)
+    let session = try ISCSISession(
+        transport: transport, configuration: configuration(normal: true), clock: time.source)
+    try await session.login()
+    let operation = Task { try await session.execute(.testUnitReady(), lun: LogicalUnit(0)) }
+    try await awaitDeadlinePhase {
+        await session.commandWindowWaitingCount == 1 && time.hasSleeper(after: .seconds(30))
+    }
+    time.advance(by: .seconds(waited), wakeTimers: true)
+    if waited < 30 {
+        #expect(await session.state == .ready)
+        #expect(await session.commandWindowWaitingCount == 1)
+        try await transport.openWindow()
+        #expect(try await operation.value.data.isEmpty)
+        #expect(await transport.writes.filter { $0.opcode == 1 }.count == 1)
+        #expect(await session.state == .ready)
+    } else {
+        await #expect(throws: ProtocolError.timedOut) { try await operation.value }
+        #expect(await transport.writes.filter { $0.opcode == 1 }.isEmpty)
+        #expect(await session.state == .failed)
+        #expect(await transport.isClosed)
+    }
+    #expect(await transport.writes.filter { $0.opcode == 0 }.isEmpty)
+    await session.close()
+    try await awaitDeadlinePhase { time.pendingCount == 0 }
+}
+
+/// I18 with a timeout of the caller's own, as the barrier passes the rest of its recovery
+/// window: it bounds the whole call from its start, the wait before the stamp included, as
+/// before, and the pre-issue bound doesn't apply. A READ allowed 10 seconds that waits 5 for the
+/// window still ends 10 seconds after it was called, though it was stamped 5 seconds before;
+/// one allowed 45 seconds may wait 35 for the window and still complete.
+@Test(arguments: [false, true])
+private func aTimeoutOfTheCallersOwnStillBoundsTheWholeCall(_ longer: Bool) async throws {
+    let time = ManualSessionTime()
+    let transport = try DeadlineTransport(.window)
+    let session = try ISCSISession(
+        transport: transport, configuration: configuration(normal: true), clock: time.source)
+    try await session.login()
+    let operation = Task {
+        try await session.executeCommand(
+            .read10(lba: 0, blocks: 1, blockSize: 512), lun: LogicalUnit(0), output: Data(),
+            inspection: nil, timeout: .seconds(longer ? 45 : 10))
+    }
+    try await awaitDeadlinePhase {
+        await session.commandWindowWaitingCount == 1
+            && time.hasSleeper(after: .seconds(longer ? 45 : 10))
+    }
+    time.advance(by: .seconds(longer ? 35 : 5), wakeTimers: true)
+    #expect(await session.state == .ready)
+    try await transport.openWindow()
+    try await awaitDeadlinePhase { await transport.hasReply }
+    if longer {
+        time.advance(by: .seconds(9), wakeTimers: true)
+        #expect(await session.state == .ready)
+        try await transport.releaseReply()
+        #expect(try await operation.value.data.count == 512)
+        #expect(await session.state == .ready)
+    } else {
+        time.advance(by: .seconds(5), wakeTimers: true)
+        await #expect(throws: ProtocolError.timedOut) { try await operation.value }
+        #expect(await session.state == .failed)
+        #expect(await transport.isClosed)
+    }
+    #expect(await transport.writes.filter { $0.opcode == 1 }.count == 1)
+    await session.close()
+    try await awaitDeadlinePhase { time.pendingCount == 0 }
+}
+
+/// I18 through the production clock's shared timer: the watchdog, asleep until the pre-issue
+/// bound, wakes there and sleeps again until the command deadline the stamping turn started.
+@Test(arguments: [25, 29, 30, 31])
+private func aCommandDeadlineStartsAtItsStampingTurnThroughTheSharedTimer(_ afterStamp: Int)
+    async throws
+{
+    let time = ManualSessionTime()
+    let source = time.source
+    let timer = DeadlineTimer(now: { source.now }, sleep: { try await source.sleep(until: $0) })
+    let transport = try DeadlineTransport(.window)
+    let session = try ISCSISession(
+        transport: transport, configuration: configuration(normal: true),
+        clock: SessionClock(timer: timer))
+    try await session.login()
+    let operation = Task {
+        try await session.execute(
+            .read10(lba: 0, blocks: 1, blockSize: 512), lun: LogicalUnit(0))
+    }
+    // The shared timer sleeps for the idle probe's +10 s; the READ's +30 s bound shares it.
+    try await awaitDeadlinePhase {
+        await session.commandWindowWaitingCount == 1 && time.hasSleeper(after: .seconds(10))
+            && timer.pendingCount == 2
+    }
+    time.advance(by: .seconds(20), wakeTimers: true)
+    try await awaitDeadlinePhase { time.hasSleeper(after: .seconds(30)) }
+    try await transport.openWindow()
+    try await awaitDeadlinePhase { await transport.hasReply }
+    time.advance(by: .seconds(afterStamp), wakeTimers: true)
+    if afterStamp < 30 {
+        try await awaitDeadlinePhase { time.hasSleeper(after: .seconds(50)) }
+        #expect(await session.state == .ready)
+        try await transport.releaseReply()
+        #expect(try await operation.value.data.count == 512)
         #expect(await session.state == .ready)
     } else {
         await #expect(throws: ProtocolError.timedOut) { try await operation.value }

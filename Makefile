@@ -79,3 +79,5 @@ lint:
 	xcrun clang -std=c11 -Wall -Wextra -Werror -I tests/FSKitNativeDiagnostics/include -fsyntax-only tests/FSKitNativeDiagnostics/FSKitNativeDiagnostics.c
 	xcrun clang-format --dry-run --Werror src/ISCSIPlatformNative/DiskArbitrationStatus.h
 	xcrun clang -std=c11 -Wall -Wextra -Werror -x c -include src/ISCSIPlatformNative/DiskArbitrationStatus.h -fsyntax-only /dev/null
+	xcrun clang-format --dry-run --Werror src/ISCSICRC32C/ISCSICRC32C.h
+	xcrun clang -std=c11 -Wall -Wextra -Werror -x c -include src/ISCSICRC32C/ISCSICRC32C.h -fsyntax-only /dev/null

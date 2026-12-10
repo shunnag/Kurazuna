@@ -36,7 +36,7 @@ private func recoveryBacking(blockSize: UInt32) -> RecoveryBacking {
     return backing
 }
 
-@Test(arguments: [UInt32(512), 4096])
+@Test(.goldenTrace, arguments: [UInt32(512), 4096])
 func aDroppedReadWaitsForARevalidatedSessionThenRunsAgain(_ blockSize: UInt32) async throws {
     let f = try await RecoveryFixture(backing: recoveryBacking(blockSize: blockSize))
     let start = f.opcodes.count
@@ -58,7 +58,7 @@ func aDroppedReadWaitsForARevalidatedSessionThenRunsAgain(_ blockSize: UInt32) a
 
 private enum RestartPoint: String, CaseIterable { case dataOut, synchronization }
 
-@Test(arguments: RestartPoint.allCases)
+@Test(.goldenTrace, arguments: RestartPoint.allCases)
 private func aWriteSpanningARestartIsSentAgainAndFlushedWithinOneEpoch(_ point: RestartPoint)
     async throws
 {
@@ -90,7 +90,8 @@ private func aWriteSpanningARestartIsSentAgainAndFlushedWithinOneEpoch(_ point: 
     await volume.shutdown()
 }
 
-@Test func aResetReportedWithoutALostConnectionBeginsAnEpochAndRedoesTheWrite() async throws {
+@Test(.goldenTrace)
+func aResetReportedWithoutALostConnectionBeginsAnEpochAndRedoesTheWrite() async throws {
     let f = try await RecoveryFixture()
     let volume = LUNImageVolume(disk: f.disk, identifier: UUID())
     let payload = Data((0..<3072).map { UInt8(truncatingIfNeeded: $0 &+ 3) })
@@ -108,7 +109,8 @@ private func aWriteSpanningARestartIsSentAgainAndFlushedWithinOneEpoch(_ point: 
     await volume.shutdown()
 }
 
-@Test func aWriteThatNeverCompletesWithinOneEpochIsBoundedAndLatchesTheDisk() async throws {
+@Test(.goldenTrace)
+func aWriteThatNeverCompletesWithinOneEpochIsBoundedAndLatchesTheDisk() async throws {
     let f = try await RecoveryFixture()
     let volume = LUNImageVolume(disk: f.disk, identifier: UUID())
     // Every pass's WRITE reports another reset, then runs once more, so every pass ends in
@@ -129,7 +131,7 @@ private func aWriteSpanningARestartIsSentAgainAndFlushedWithinOneEpoch(_ point: 
     await volume.shutdown()
 }
 
-@Test func anUnansweredHeartbeatReconnectsWithoutWaitingIO() async throws {
+@Test(.goldenTrace) func anUnansweredHeartbeatReconnectsWithoutWaitingIO() async throws {
     let sessionTime = ManualSessionTime()
     let f = try await RecoveryFixture(sessionTime: sessionTime)
     f.backing.change { $0.answersHeartbeats = false }
@@ -155,7 +157,7 @@ private func aWriteSpanningARestartIsSentAgainAndFlushedWithinOneEpoch(_ point: 
     await f.disk.close()
 }
 
-@Test(arguments: [(UInt8(2), UInt16(5)), (3, 5), (1, 0)])
+@Test(.goldenTrace, arguments: [(UInt8(2), UInt16(5)), (3, 5), (1, 0)])
 private func aTargetRequestToEndTheConnectionWaitsItsTime2WaitThenReconnects(
     _ event: (UInt8, UInt16)
 ) async throws {
@@ -173,7 +175,7 @@ private func aTargetRequestToEndTheConnectionWaitsItsTime2WaitThenReconnects(
     await f.disk.close()
 }
 
-@Test func loginFailuresThatCanClearAreRetriedWithBackoff() async throws {
+@Test(.goldenTrace) func loginFailuresThatCanClearAreRetriedWithBackoff() async throws {
     let f = try await RecoveryFixture()
     f.backing.scriptLogins([.refuse, .reject(2, 3), .reject(3, 1)])
     f.backing.arm(.drop, on: 0x28)
@@ -191,7 +193,7 @@ private func aTargetRequestToEndTheConnectionWaitsItsTime2WaitThenReconnects(
 }
 
 // 0201 and 0202 are retried for a while; see the authorization tests below.
-@Test(arguments: [(UInt8(2), UInt8(7)), (2, 0)])
+@Test(.goldenTrace, arguments: [(UInt8(2), UInt8(7)), (2, 0)])
 private func loginRejectionsThatCannotClearStopTheDisk(_ status: (UInt8, UInt8)) async throws {
     let f = try await RecoveryFixture()
     f.backing.scriptLogins([.reject(status.0, status.1)])
@@ -243,7 +245,7 @@ private struct DeviceChange: Sendable, CustomStringConvertible {
     ]
 }
 
-@Test(arguments: DeviceChange.all)
+@Test(.goldenTrace, arguments: DeviceChange.all)
 private func aDifferentDeviceAfterLoggingInAgainStopsTheDisk(_ change: DeviceChange) async throws {
     let f = try await RecoveryFixture()
     f.backing.arm(.drop, on: 0x28)
@@ -274,7 +276,7 @@ private func removable4KnBacking() -> RecoveryBacking {
 /// recovers as a 512-byte one does: the new session sends the ordering barrier before
 /// anything else, then the callback is sent again and flushed. Before the ordering barrier,
 /// such a LUN stopped instead.
-@Test(arguments: [UInt8(0x2A), 0x35])
+@Test(.goldenTrace, arguments: [UInt8(0x2A), 0x35])
 private func ordinary4KnWriteIsOrderedByTheBarrierWhenItsWriteOrFlushReplyIsLost(_ opcode: UInt8)
     async throws
 {
@@ -307,7 +309,8 @@ private func ordinary4KnWriteIsOrderedByTheBarrierWhenItsWriteOrFlushReplyIsLost
     await volume.shutdown()
 }
 
-@Test private func ordinary4KnPartialWriteRecoversWhenOnlyItsPreReadWasLost() async throws {
+@Test(.goldenTrace)
+private func ordinary4KnPartialWriteRecoversWhenOnlyItsPreReadWasLost() async throws {
     let f = try await RecoveryFixture(backing: recoveryBacking(blockSize: 4096))
     let volume = LUNImageVolume(disk: f.disk, identifier: UUID())
     let patch = Data(0..<37)
@@ -325,7 +328,7 @@ private func ordinary4KnWriteIsOrderedByTheBarrierWhenItsWriteOrFlushReplyIsLost
     await volume.shutdown()
 }
 
-@Test(arguments: [UInt8(0x28), 0x2A, 0x35])
+@Test(.goldenTrace, arguments: [UInt8(0x28), 0x2A, 0x35])
 private func removableMediaAttentionStopsReadWriteAndFlush(_ opcode: UInt8) async throws {
     let backing = removable4KnBacking()
     let f = try await RecoveryFixture(backing: backing)
@@ -360,7 +363,8 @@ private func removableMediaAttentionStopsReadWriteAndFlush(_ opcode: UInt8) asyn
     await next.disk.close()
 }
 
-@Test func removableMediaAttentionOnTheFinalReadAttemptStopsTheNextCaller() async throws {
+@Test(.goldenTrace)
+func removableMediaAttentionOnTheFinalReadAttemptStopsTheNextCaller() async throws {
     let f = try await RecoveryFixture(backing: removable4KnBacking())
     let start = f.opcodes.count
     f.backing.arm(.attentions([0x2F, 0x2F, 0x28], losingCache: false), on: 0x28)
@@ -371,7 +375,7 @@ private func removableMediaAttentionStopsReadWriteAndFlush(_ opcode: UInt8) asyn
     await f.disk.close()
 }
 
-@Test(arguments: [false, true])
+@Test(.goldenTrace, arguments: [false, true])
 private func fixed4KnIdentityIsCheckedOnTheFinalReadAttempt(changed: Bool) async throws {
     let backing = RecoveryBacking()
     backing.change {
@@ -398,7 +402,7 @@ private func fixed4KnIdentityIsCheckedOnTheFinalReadAttempt(changed: Bool) async
     await f.disk.close()
 }
 
-@Test func cancellingIdentityRevalidationKeepsTheNextCallerOffTheDisk() async throws {
+@Test(.goldenTrace) func cancellingIdentityRevalidationKeepsTheNextCallerOffTheDisk() async throws {
     let f = try await RecoveryFixture()
     f.backing.arm(.reset, on: 0x28)
     f.backing.change { $0.notReady = true }
@@ -416,7 +420,7 @@ private func fixed4KnIdentityIsCheckedOnTheFinalReadAttempt(changed: Bool) async
     await f.disk.close()
 }
 
-@Test func removableMediaCannotBeReidentifiedAfterReconnect() async throws {
+@Test(.goldenTrace) func removableMediaCannotBeReidentifiedAfterReconnect() async throws {
     let backing = removable4KnBacking()
     let f = try await RecoveryFixture(backing: backing)
     let start = f.opcodes.count
@@ -441,14 +445,14 @@ private func fixed4KnIdentityIsCheckedOnTheFinalReadAttempt(changed: Bool) async
 
 /// A 512-byte LUN reporting removable media, as with tgt `removable=1`, stops like a 4Kn one:
 /// the logical unit's name can't identify the medium now in the drive. This is a
-/// deliberate change since build 205, which logged in again and continued.
+/// deliberate change since Kurazuna 1.0 beta 1, which logged in again and continued.
 private func removable512Backing() -> RecoveryBacking {
     let backing = RecoveryBacking()
     backing.change { $0.removable = true }
     return backing
 }
 
-@Test(arguments: [false, true])
+@Test(.goldenTrace, arguments: [false, true])
 private func aRemovable512DiskStopsWhenItReconnects(readOnly: Bool) async throws {
     let backing = removable512Backing()
     let f = try await RecoveryFixture(backing: backing)
@@ -474,7 +478,7 @@ private func aRemovable512DiskStopsWhenItReconnects(readOnly: Bool) async throws
     await disk.close()
 }
 
-@Test(arguments: [UInt8(0x28), 0x2A, 0x35])
+@Test(.goldenTrace, arguments: [UInt8(0x28), 0x2A, 0x35])
 private func removable512AttentionStopsReadWriteAndFlush(_ opcode: UInt8) async throws {
     let backing = removable512Backing()
     let f = try await RecoveryFixture(backing: backing)
@@ -506,7 +510,7 @@ private func removable512AttentionStopsReadWriteAndFlush(_ opcode: UInt8) async 
     await f.disk.close()
 }
 
-@Test func theConnectorsPortalGroupCheckAlsoStopsTheDisk() async throws {
+@Test(.goldenTrace) func theConnectorsPortalGroupCheckAlsoStopsTheDisk() async throws {
     let f = try await RecoveryFixture(expectsPortalGroup: true)
     f.backing.arm(.drop, on: 0x28)
     let read = Task { try await f.disk.read(offset: 0, length: 1024) }
@@ -518,7 +522,8 @@ private func removable512AttentionStopsReadWriteAndFlush(_ opcode: UInt8) async 
     await f.disk.close()
 }
 
-@Test func anIdentityQueryThatFailsAfterLoggingInAgainIsAskedAgainLater() async throws {
+@Test(.goldenTrace)
+func anIdentityQueryThatFailsAfterLoggingInAgainIsAskedAgainLater() async throws {
     let f = try await RecoveryFixture()
     f.backing.arm(.drop, on: 0x28)
     f.backing.change { $0.abortedIdentityQueries = 1 }
@@ -534,7 +539,7 @@ private func removable512AttentionStopsReadWriteAndFlush(_ opcode: UInt8) async 
     await f.disk.close()
 }
 
-@Test func onlyARejectedIdentityPageMeansTheDeviceHasNoNames() async throws {
+@Test(.goldenTrace) func onlyARejectedIdentityPageMeansTheDeviceHasNoNames() async throws {
     let f = try await RecoveryFixture()
     let session = f.recovering.initialSession
     let lun = try LogicalUnit(0)
@@ -548,7 +553,7 @@ private func removable512AttentionStopsReadWriteAndFlush(_ opcode: UInt8) async 
     await f.disk.close()
 }
 
-@Test func aBlockedReadFailsAfterItsWindowAndRecoveryContinues() async throws {
+@Test(.goldenTrace) func aBlockedReadFailsAfterItsWindowAndRecoveryContinues() async throws {
     let f = try await RecoveryFixture()
     f.backing.change { $0.refusing = true }
     f.backing.arm(.drop, on: 0x28)
@@ -565,7 +570,7 @@ private func removable512AttentionStopsReadWriteAndFlush(_ opcode: UInt8) async 
     await f.disk.close()
 }
 
-@Test(arguments: [UInt8(0x2A), 0x35])
+@Test(.goldenTrace, arguments: [UInt8(0x2A), 0x35])
 private func aBlockedWriteOrFlushFailsAfterItsWindowAndLatchesTheDisk(_ opcode: UInt8)
     async throws
 {
@@ -599,7 +604,7 @@ private func aBlockedWriteOrFlushFailsAfterItsWindowAndLatchesTheDisk(_ opcode: 
     await f.disk.close()
 }
 
-@Test func aPartialWriteWhoseReadExpiresLatchesTheDisk() async throws {
+@Test(.goldenTrace) func aPartialWriteWhoseReadExpiresLatchesTheDisk() async throws {
     let f = try await RecoveryFixture()
     f.backing.change { $0.refusing = true }
     f.backing.arm(.drop, on: 0x28)
@@ -615,7 +620,7 @@ private func aBlockedWriteOrFlushFailsAfterItsWindowAndLatchesTheDisk(_ opcode: 
     await f.disk.close()
 }
 
-@Test func anIdleOutageLongerThanTheWindowKeepsRetryingAndRecovers() async throws {
+@Test(.goldenTrace) func anIdleOutageLongerThanTheWindowKeepsRetryingAndRecovers() async throws {
     let f = try await RecoveryFixture()
     f.backing.change { $0.refusing = true }
     await f.first.drop()
@@ -644,7 +649,7 @@ private func aBlockedWriteOrFlushFailsAfterItsWindowAndLatchesTheDisk(_ opcode: 
 
 private enum Abandonment: String, CaseIterable { case unmount, deactivate, unload, control }
 
-@Test(arguments: Abandonment.allCases)
+@Test(.goldenTrace, arguments: Abandonment.allCases)
 private func abandoningRecoveryFailsBlockedIOAtOnceAndStopsLoggingIn(_ how: Abandonment)
     async throws
 {
@@ -677,7 +682,7 @@ private func abandoningRecoveryFailsBlockedIOAtOnceAndStopsLoggingIn(_ how: Aban
     await volume.shutdown()
 }
 
-@Test func theConnectionControlIsWriteOnlyAndAcceptsOnlyAbandon() async throws {
+@Test(.goldenTrace) func theConnectionControlIsWriteOnlyAndAcceptsOnlyAbandon() async throws {
     let f = try await RecoveryFixture()
     let volume = LUNImageVolume(disk: f.disk, identifier: UUID())
     let name = FSFileName(string: ConnectionDescriptor.connectionControlAttributeName)
@@ -707,7 +712,7 @@ private func abandoningRecoveryFailsBlockedIOAtOnceAndStopsLoggingIn(_ how: Aban
     await volume.shutdown()
 }
 
-@Test(arguments: [false, true])
+@Test(.goldenTrace, arguments: [false, true])
 private func cancellingABlockedCallbackReturnsAtOnceAndRecoveryContinues(_ write: Bool)
     async throws
 {
@@ -746,7 +751,7 @@ private func cancellingABlockedCallbackReturnsAtOnceAndRecoveryContinues(_ write
     await volume.shutdown()
 }
 
-@Test func cancellingAWriteBlockedBeforeSendingAnythingDoesNotLatch() async throws {
+@Test(.goldenTrace) func cancellingAWriteBlockedBeforeSendingAnythingDoesNotLatch() async throws {
     let f = try await RecoveryFixture()
     let volume = LUNImageVolume(disk: f.disk, identifier: UUID())
     await f.first.drop()
@@ -769,7 +774,7 @@ private func cancellingABlockedCallbackReturnsAtOnceAndRecoveryContinues(_ write
     await volume.shutdown()
 }
 
-@Test func cancellingAWriteBlockedAfterPartOfItWasSentLatchesTheDisk() async throws {
+@Test(.goldenTrace) func cancellingAWriteBlockedAfterPartOfItWasSentLatchesTheDisk() async throws {
     let f = try await RecoveryFixture()
     let volume = LUNImageVolume(disk: f.disk, identifier: UUID())
     // The first 1 KiB chunk is acknowledged; the connection is lost on the second.
@@ -788,7 +793,8 @@ private func cancellingABlockedCallbackReturnsAtOnceAndRecoveryContinues(_ write
     await volume.shutdown()
 }
 
-@Test func cancellingAReadTheTargetHoldsEndsTheSessionAndRecoveryContinues() async throws {
+@Test(.goldenTrace)
+func cancellingAReadTheTargetHoldsEndsTheSessionAndRecoveryContinues() async throws {
     let f = try await RecoveryFixture()
     f.backing.arm(.hold, on: 0x28)
     let read = Task { try await f.disk.read(offset: 0, length: 1024) }
@@ -805,7 +811,9 @@ private func cancellingABlockedCallbackReturnsAtOnceAndRecoveryContinues(_ write
     await f.disk.close()
 }
 
-@Test(arguments: [(UInt8(0x2A), RecoveryBacking.Phase.command), (0x2A, .dataOut), (0x35, .command)])
+@Test(
+    .goldenTrace,
+    arguments: [(UInt8(0x2A), RecoveryBacking.Phase.command), (0x2A, .dataOut), (0x35, .command)])
 private func cancellingAWriteOrFlushTheTargetHoldsLatchesTheDisk(
     _ opcode: UInt8, _ phase: RecoveryBacking.Phase
 ) async throws {
@@ -836,7 +844,413 @@ private func cancellingAWriteOrFlushTheTargetHoldsLatchesTheDisk(
     await f.disk.close()
 }
 
-@Test func aReconnectingVolumeReportsItsStateAndStillAdmitsOpens() async throws {
+/// The CmdSNs of every command connection `index` carried, sorted.
+private func commandSequenceNumbers(_ f: RecoveryFixture, on index: Int) -> [UInt32] {
+    Set(f.opcodes).flatMap { f.backing.commandHeaders(on: index, opcode: $0) }
+        .map { $0.uint32(at: 24) }.sorted()
+}
+
+/// §10.2 (vi): a callback cancelled while its command waits for
+/// the command window sent nothing. The command is withdrawn: the caller is told ECANCELED,
+/// nothing is latched, no reconnection starts, and the same connection carries the next
+/// command with the next CmdSN.
+@Test(.goldenTrace, arguments: [false, true])
+func aCallbackCancelledBeforeItsCommandIsStampedLeavesTheDiskWorking(_ write: Bool)
+    async throws
+{
+    let backing = RecoveryBacking()
+    backing.change { $0.commandWindow = .single }
+    let f = try await RecoveryFixture(backing: backing)
+    let volume = LUNImageVolume(disk: f.disk, identifier: UUID())
+    let session = f.recovering.initialSession
+    f.backing.change { $0.commandWindow = .closed }
+    // This READ's answer closes the window.
+    #expect(try await f.disk.read(offset: 0, length: 1024) == original)
+    let issued = f.opcodes.count
+    let blocked = Task {
+        if write {
+            _ = try await volume.write(
+                contents: Data(repeating: 0xEE, count: 1024), to: volume.imageItem, at: 0)
+        } else {
+            _ = try await volume.readChunks(
+                from: volume.imageItem, at: 0, length: 1024, bufferLength: 1024,
+                consume: { _, _ in })
+        }
+    }
+    try await recoveryPhase("the command waiting for the window") {
+        await session.commandWindowWaitingCount == 1
+    }
+    blocked.cancel()
+    await #expect(throws: POSIXError(.ECANCELED)) { try await blocked.value }
+    #expect(f.opcodes.count == issued)
+    #expect(await session.commandWindowWaitingCount == 0)
+    #expect(await session.state == .ready)
+    #expect(await !session.hasUnansweredMutation)
+    #expect(await f.disk.connectionState() == .connected)
+    #expect(await f.recovering.health() == .ready)
+    #expect(await !f.recovering.isRecovering)
+    // The window opens again: the disk keeps working on the same connection.
+    f.backing.change { $0.commandWindow = .single }
+    try await f.first.announceCommandWindow()
+    let payload = Data(repeating: 0x6B, count: 1024)
+    let rewrite = Task { try await volume.write(contents: payload, to: volume.imageItem, at: 0) }
+    #expect(try await finished(rewrite, "the next write").get() == 1024)
+    #expect(f.backing.stableMedia.prefix(1024) == payload)
+    #expect(Array(f.opcodes[issued...]) == [0x2A, 0x35])
+    #expect(f.backing.acceptedLogins == 1)
+    let numbers = commandSequenceNumbers(f, on: 0)
+    #expect(numbers == (0..<numbers.count).map { numbers[0] &+ UInt32($0) })
+    await volume.shutdown()
+}
+
+/// §10.2 (vi): a write callback that already sent its first WRITE is cancelled while its second
+/// waits for the command window. The second is withdrawn, but the medium may hold the first:
+/// the disk is latched as by any cancelled write that sent data, without failing the session.
+@Test(.goldenTrace)
+func aWriteCallbackCancelledAfterItSentDataIsLatchedEvenIfItsLastWRITEIsWithdrawn()
+    async throws
+{
+    let backing = RecoveryBacking()
+    backing.change { $0.commandWindow = .single }
+    let f = try await RecoveryFixture(backing: backing)
+    let volume = LUNImageVolume(disk: f.disk, identifier: UUID())
+    let session = f.recovering.initialSession
+    // The first 1 KiB WRITE's answers close the window behind it.
+    f.backing.change { $0.commandWindow = .closed }
+    let blocked = Task {
+        _ = try await volume.write(
+            contents: Data(repeating: 0xEE, count: 2048), to: volume.imageItem, at: 0)
+    }
+    try await recoveryPhase("the second WRITE waiting for the window") {
+        await session.commandWindowWaitingCount == 1
+    }
+    #expect(count(0x2A, in: f.opcodes) == 1)
+    blocked.cancel()
+    await #expect(throws: POSIXError(.ECANCELED)) { try await blocked.value }
+    #expect(count(0x2A, in: f.opcodes) == 1)
+    #expect(await f.disk.connectionState() == .interrupted)
+    try await expectLatched(f, .mutationInterrupted)
+    #expect(await session.state == .ready)
+    #expect(await !f.recovering.isRecovering)
+    #expect(f.backing.acceptedLogins == 1)
+    await volume.shutdown()
+}
+
+/// §10.2 (x): the answer to a command whose caller was cancelled after its Command PDU was sent
+/// arrives right after the cancellation. The session ends with the cancellation as its reason,
+/// never with the late answer as a protocol error: a READ is recovered as before, and a WRITE
+/// latches the disk as before.
+@Test(.goldenTrace, arguments: [false, true])
+func anAnswerRightAfterItsCommandWasCancelledEndsTheSessionAsTheCancellation(_ write: Bool)
+    async throws
+{
+    let f = try await RecoveryFixture()
+    let session = f.recovering.initialSession
+    let first = f.first
+    // The target answers at once (R2T, or Data-In with the status); the answer is held back.
+    await first.pauseResponses(matching: write ? 0x31 : 0x25)
+    let operation = Task {
+        if write {
+            try await f.disk.write(offset: 0, data: Data(repeating: 0xA5, count: 512))
+        } else {
+            _ = try await f.disk.read(offset: 0, length: 1024)
+        }
+    }
+    try await recoveryPhase("the held answer") { await first.isResponsePaused }
+    operation.cancel()
+    await first.pauseResponses(matching: nil)
+    await #expect(throws: CancellationError.self) { try await operation.value }
+    // Recovery closes the failed session at once; its reason stays.
+    try await recoveryPhase("the failed session") { await session.terminationReason != nil }
+    #expect(await session.terminationReason is CancellationError)
+    if write {
+        // Whether the target applied the stamped WRITE is unknown: no later I/O is admitted.
+        #expect(await f.disk.connectionState() == .interrupted)
+        try await waitForRecoveryToStop(f)
+        try await expectLatched(f, .mutationInterrupted)
+        #expect(f.backing.acceptedLogins == 1)
+    } else {
+        let recovering = f.recovering
+        try await recoveryPhase("eager recovery") { await recovering.isRecovering }
+        try await f.releaseNextAttempt()
+        try await f.waitForHealth(.ready)
+        #expect(try await f.disk.read(offset: 0, length: 1024) == original)
+        #expect(await f.recovering.epoch == 1)
+    }
+    await f.disk.close()
+}
+
+/// §10.2 (vi) during a revalidation. A READ's unit attention (29h) has RemoteDisk ask the device
+/// whether it changed, and the READ's caller is cancelled while a probe waits for the command
+/// window, before its stamping turn: the first probe (INQUIRY), or the next one once INQUIRY was
+/// answered. The probe is withdrawn, but the device is still unconfirmed, so its session fails
+/// with the cancellation, as a cancelled probe's session always did: the disk reconnects, and
+/// the new login revalidates, instead of the disk stopping.
+@Test(.goldenTrace, arguments: [false, true])
+func aRevalidationProbeWithdrawnByACancellationReconnects(_ afterInquiry: Bool) async throws {
+    let backing = RecoveryBacking()
+    backing.change { $0.commandWindow = .single }
+    let f = try await RecoveryFixture(backing: backing)
+    let session = f.recovering.initialSession
+    let first = f.first
+    f.backing.arm(.reset, on: 0x28)
+    if afterInquiry {
+        // The READ's answer leaves room for INQUIRY, whose answer closes the window.
+        await first.pauseResponses(matching: 0x21)
+    } else {
+        // The READ's answer closes the window.
+        f.backing.change { $0.commandWindow = .closed }
+    }
+    let issued = f.opcodes.count
+    let read = Task { try await f.disk.read(offset: 0, length: 1024) }
+    if afterInquiry {
+        try await recoveryPhase("the READ's unit attention") { await first.isResponsePaused }
+        f.backing.change { $0.commandWindow = .closed }
+        await first.pauseResponses(matching: nil)
+    }
+    try await recoveryPhase("a probe waiting for the window") {
+        await session.commandWindowWaitingCount == 1
+    }
+    #expect(Array(f.opcodes[issued...]) == (afterInquiry ? [0x28, 0x12] : [0x28]))
+    read.cancel()
+    // The READ fails with its unit attention, as when the device's identity can't be settled.
+    let outcome = failure(try await finished(read, "the cancelled READ"))
+    guard case ProtocolError.scsiFailure(let status, _)? = outcome as? ProtocolError else {
+        Issue.record("The cancelled READ ended with \(String(describing: outcome))")
+        return
+    }
+    #expect(status == 2)
+    #expect(await session.terminationReason is CancellationError)
+    let recovering = f.recovering
+    try await recoveryPhase("eager recovery") { await recovering.isRecovering }
+    #expect(await f.disk.connectionState() == .reconnecting)
+    f.backing.change { $0.commandWindow = .wide }
+    try await f.releaseNextAttempt()
+    try await f.waitForHealth(.ready)
+    #expect(await f.disk.connectionState() == .connected)
+    #expect(try await f.disk.read(offset: 0, length: 1024) == original)
+    #expect(f.backing.acceptedLogins == 2)
+    await f.disk.close()
+}
+
+/// §10.2 (vi): a WRITE withdrawn before its stamping turn left nothing in the target's cache. It
+/// never keeps the disk dirty, even once the connection is reestablished: nothing is flushed for
+/// it, and an image's final barrier, sent on the new connection, finds the disk clean.
+@Test(.goldenTrace) func aWithdrawnWriteLeavesNothingToFlushOnALaterConnection() async throws {
+    let backing = RecoveryBacking()
+    backing.change { $0.commandWindow = .single }
+    let f = try await RecoveryFixture(backing: backing)
+    let volume = LUNImageVolume(disk: f.disk, identifier: UUID())
+    let session = f.recovering.initialSession
+    f.backing.change { $0.commandWindow = .closed }
+    // This READ's answer closes the window.
+    #expect(try await f.disk.read(offset: 0, length: 1024) == original)
+    let blocked = Task {
+        _ = try await volume.write(
+            contents: Data(repeating: 0xEE, count: 1024), to: volume.imageItem, at: 0)
+    }
+    try await recoveryPhase("the WRITE waiting for the window") {
+        await session.commandWindowWaitingCount == 1
+    }
+    blocked.cancel()
+    await #expect(throws: POSIXError(.ECANCELED)) { try await blocked.value }
+    #expect(f.disk.coverage.issuedGeneration == 1 && f.disk.coverage.isClean)
+    // The connection is lost and reestablished.
+    f.backing.change { $0.commandWindow = .wide }
+    await f.first.drop()
+    let recovering = f.recovering
+    try await recoveryPhase("eager recovery") { await recovering.isRecovering }
+    try await f.releaseNextAttempt()
+    try await f.waitForHealth(.ready)
+    #expect(await f.recovering.epoch == 1)
+    #expect(f.disk.coverage.isClean)
+    let start = f.opcodes.count
+    try await volume.synchronize(flags: .wait)
+    #expect(f.opcodes.count == start)
+    try await f.disk.synchronizeForImageEjection()
+    #expect(Array(f.opcodes[start...]) == [0x35])
+    #expect(f.disk.coverage.isClean)
+    #expect(count(0x2A, in: f.opcodes) == 0)
+    await volume.shutdown()
+}
+
+/// §10.2 (vi) on a disk with one fixed session and no connector. A write callback cancelled
+/// while a WRITE waits for the command window has that WRITE withdrawn. If an earlier WRITE of
+/// the callback was sent, the medium may hold part of it: the disk is stopped, as the cancelled
+/// session stopped it before. If none was, nothing is stopped and the session carries the
+/// next write.
+@Test(.goldenTrace, arguments: [false, true])
+func aFixedSessionLatchesAWithdrawnWriteCallbackOnlyIfItSentData(_ sentData: Bool)
+    async throws
+{
+    let backing = RecoveryBacking()
+    backing.change { $0.commandWindow = .single }
+    let connection = backing.makeConnection()
+    try await connection.connect()
+    let session = try ISCSISession(
+        transport: connection, configuration: configuration(normal: true))
+    try await session.login()
+    let lun = try LogicalUnit(0)
+    let information = try await DiskProbe.diskInformation(session: session, lun: lun)
+    let disk = RemoteDisk(
+        session: session, lun: lun, capacity: information.capacity, readOnly: false,
+        maximumTransferBlocks: 2, diagnostics: nil)
+    backing.change { $0.commandWindow = .closed }
+    if !sentData {
+        // This READ's answer closes the window.
+        #expect(try await disk.read(offset: 0, length: 1024) == original)
+    }
+    // Two WRITEs of 1 KiB, or one: the first's answers close the window behind it.
+    let write = Task {
+        try await disk.write(offset: 0, data: Data(repeating: 0xEE, count: sentData ? 2048 : 1024))
+    }
+    try await recoveryPhase("a WRITE waiting for the window") {
+        await session.commandWindowWaitingCount == 1
+    }
+    #expect(count(0x2A, in: backing.commands) == (sentData ? 1 : 0))
+    write.cancel()
+    await #expect(throws: CancellationError.self) { try await write.value }
+    #expect(count(0x2A, in: backing.commands) == (sentData ? 1 : 0))
+    #expect(await session.state == .ready)
+    if sentData {
+        #expect(await disk.connectionState() == .interrupted)
+        await #expect(throws: SessionRecoveryError.mutationInterrupted) {
+            try await disk.read(offset: 0, length: 1024)
+        }
+    } else {
+        #expect(await disk.connectionState() == .connected)
+        backing.change { $0.commandWindow = .wide }
+        try await connection.announceCommandWindow()
+        let payload = Data(repeating: 0x6B, count: 1024)
+        try await disk.write(offset: 0, data: payload)
+        try await disk.synchronize()
+        #expect(backing.stableMedia.prefix(1024) == payload)
+    }
+    await disk.close()
+}
+
+/// I18 (§10.2 (v)): a command that waits for the command window
+/// longer than its own 30-second bound, before its stamping turn, fails its session with
+/// `timedOut`, which is recovered like a lost connection. Nothing of it was sent: a READ doesn't
+/// stop the disk, and a WRITE latches nothing, needs no barrier and is sent on the new
+/// connection.
+@Test(.goldenTrace, arguments: [false, true])
+func aCommandWaitingPastItsPreIssueBoundReconnects(_ write: Bool) async throws {
+    let sessionTime = ManualSessionTime()
+    let backing = RecoveryBacking()
+    backing.change { $0.commandWindow = .single }
+    let f = try await RecoveryFixture(sessionTime: sessionTime, backing: backing)
+    let session = f.recovering.initialSession
+    f.backing.change { $0.commandWindow = .closed }
+    // This READ's answer closes the window.
+    #expect(try await f.disk.read(offset: 0, length: 1024) == original)
+    let issued = f.opcodes.count
+    let payload = Data(repeating: 0x6B, count: 1024)
+    let blocked = Task { () async throws -> Data? in
+        guard write else { return try await f.disk.read(offset: 0, length: 1024) }
+        try await f.disk.write(offset: 0, data: payload)
+        return nil
+    }
+    try await recoveryPhase("the command waiting for the window") {
+        await session.commandWindowWaitingCount == 1
+    }
+    sessionTime.advance(by: .seconds(30), wakeTimers: true)
+    try await recoveryPhase("the failed session") { await session.terminationReason != nil }
+    #expect(await session.terminationReason as? ProtocolError == .timedOut)
+    #expect(f.opcodes.count == issued)
+    #expect(await !session.hasUnansweredMutation)
+    let recovering = f.recovering
+    try await recoveryPhase("eager recovery") { await recovering.isRecovering }
+    #expect(await f.disk.connectionState() == .reconnecting)
+    f.backing.change { $0.commandWindow = .wide }
+    try await f.releaseNextAttempt()
+    let result = try await finished(blocked, "the command on the new connection").get()
+    #expect(result == (write ? nil : original))
+    #expect(Array(f.opcodes[issued...]).last == (write ? 0x2A : 0x28))
+    #expect(count(write ? 0x2A : 0x28, in: f.opcodes[issued...]) == 1)
+    #expect(!f.backing.wire.contains { if case .command(_, _, 2) = $0 { true } else { false } })
+    try await f.waitForHealth(.ready)
+    #expect(await f.disk.connectionState() == .connected)
+    #expect(await f.recovering.epoch == 1)
+    #expect(f.backing.acceptedLogins == 2)
+    // Nothing is latched: the disk keeps working.
+    #expect(try await f.disk.read(offset: 0, length: 1024) == (write ? payload : original))
+    await f.disk.close()
+}
+
+/// I18: a command that waited 20 seconds for the command window is stamped, and the target
+/// never answers it. It gets its whole 30-second command deadline from the stamp: the session
+/// is still ready 29 seconds after it, 49 after the call. At 30 seconds the session fails with
+/// `timedOut` and is recovered as before: a READ is sent again on the new connection, and a
+/// WRITE, which the target may still apply, is ordered by the barrier first.
+@Test(.goldenTrace, arguments: [false, true])
+func aCommandThatWaitedForItsStampTimesOutThirtySecondsAfterIt(_ write: Bool) async throws {
+    let sessionTime = ManualSessionTime()
+    let backing = RecoveryBacking()
+    backing.change { $0.commandWindow = .single }
+    let f = try await RecoveryFixture(sessionTime: sessionTime, backing: backing)
+    let session = f.recovering.initialSession
+    f.backing.change { $0.commandWindow = .closed }
+    // This READ's answer closes the window.
+    #expect(try await f.disk.read(offset: 0, length: 1024) == original)
+    let issued = f.opcodes.count
+    if write {
+        f.backing.arm(.queue(dropping: false), on: 0x2A, phase: .dataOut)
+    } else {
+        f.backing.arm(.hold, on: 0x28)
+    }
+    let payload = Data(repeating: 0x6B, count: 1024)
+    let blocked = Task { () async throws -> Data? in
+        guard write else { return try await f.disk.read(offset: 0, length: 1024) }
+        try await f.disk.write(offset: 0, data: payload)
+        return nil
+    }
+    try await recoveryPhase("the command waiting for the window") {
+        await session.commandWindowWaitingCount == 1
+    }
+    sessionTime.advance(by: .seconds(20), wakeTimers: true)
+    f.backing.change { $0.commandWindow = .single }
+    try await f.first.announceCommandWindow()
+    let backingRef = f.backing
+    try await recoveryPhase("the command the target holds") {
+        write ? backingRef.queuedWriteCount == 1 : backingRef.held == 1
+    }
+    #expect(await session.hasUnansweredMutation == write)
+    sessionTime.advance(by: .seconds(29), wakeTimers: true)
+    // The command deadline, 30 seconds after the stamp, is what the watchdog waits for now.
+    try await recoveryPhase("the command deadline") { sessionTime.hasSleeper(after: .seconds(50)) }
+    #expect(await session.state == .ready)
+    #expect(await !f.recovering.isRecovering)
+    f.backing.change { $0.commandWindow = .wide }
+    sessionTime.advance(by: .seconds(1), wakeTimers: true)
+    try await f.waitForBlockedCommands()
+    #expect(await session.terminationReason as? ProtocolError == .timedOut)
+    // The connection the target still held was reset, not closed gracefully.
+    #expect(f.backing.wire(on: 0).last == "reset")
+    try await f.releaseNextAttempt()
+    if write {
+        try await recoveryPhase("the barrier to wait") { backingRef.parkedCount == 1 }
+        #expect(f.backing.wire(on: 1).last == "0x35 ORDERED")
+        f.backing.completeQueuedWrites()
+        #expect(try await finished(blocked, "the WRITE").get() == nil)
+        #expect(
+            Array(f.backing.wire(on: 1).suffix(4)) == [
+                "0x35 ORDERED", "0x35 -> 0x0", "0x2A", "0x2A -> 0x0",
+            ])
+        #expect(f.backing.read(offset: 0, count: 1024) == payload)
+    } else {
+        #expect(try await finished(blocked, "the READ").get() == original)
+        #expect(Array(f.backing.wire(on: 1).suffix(2)) == ["0x28", "0x28 -> 0x0"])
+        #expect(!f.backing.wire.contains { if case .command(_, _, 2) = $0 { true } else { false } })
+    }
+    #expect(count(write ? 0x2A : 0x28, in: f.opcodes[issued...]) == 2)
+    try await f.waitForHealth(.ready)
+    #expect(await f.recovering.epoch == 1)
+    #expect(f.backing.acceptedLogins == 2)
+    await f.disk.close()
+}
+
+@Test(.goldenTrace) func aReconnectingVolumeReportsItsStateAndStillAdmitsOpens() async throws {
     let f = try await RecoveryFixture()
     let volume = LUNImageVolume(disk: f.disk, identifier: UUID())
     // Acknowledged but not yet flushed, so closing the last writer has a flush to send.
@@ -860,7 +1274,7 @@ private func cancellingAWriteOrFlushTheTargetHoldsLatchesTheDisk(
     await volume.shutdown()
 }
 
-@Test func aDeferredErrorStopsTheDiskInsteadOfReconnecting() async throws {
+@Test(.goldenTrace) func aDeferredErrorStopsTheDiskInsteadOfReconnecting() async throws {
     let f = try await RecoveryFixture()
     f.backing.arm(.deferred, on: 0x28)
     await #expect(throws: ProtocolError.self) { try await f.disk.read(offset: 0, length: 1024) }
@@ -872,7 +1286,7 @@ private func cancellingAWriteOrFlushTheTargetHoldsLatchesTheDisk(
     await f.disk.close()
 }
 
-@Test func aDiskWithoutAConnectorNeverReconnects() async throws {
+@Test(.goldenTrace) func aDiskWithoutAConnectorNeverReconnects() async throws {
     let backing = RecoveryBacking()
     let connection = backing.makeConnection()
     try await connection.connect()
@@ -934,7 +1348,7 @@ private enum TransientStatus: String, CaseIterable {
     }
 }
 
-@Test(arguments: TransientStatus.allCases)
+@Test(.goldenTrace, arguments: TransientStatus.allCases)
 private func aResetFollowedByATransientStatusIsAskedAgainWithoutLatching(
     _ status: TransientStatus
 ) async throws {
@@ -952,7 +1366,7 @@ private func aResetFollowedByATransientStatusIsAskedAgainWithoutLatching(
     await f.disk.close()
 }
 
-@Test(arguments: TransientStatus.allCases)
+@Test(.goldenTrace, arguments: TransientStatus.allCases)
 private func aTransientStatusAfterLoggingInAgainIsAskedAgainLater(_ status: TransientStatus)
     async throws
 {
@@ -970,7 +1384,7 @@ private func aTransientStatusAfterLoggingInAgainIsAskedAgainLater(_ status: Tran
     await f.disk.close()
 }
 
-@Test(arguments: [false, true])
+@Test(.goldenTrace, arguments: [false, true])
 private func aDeviceNotReadyForTheWholeWindowIsNeverUsedUnchecked(_ write: Bool) async throws {
     let f = try await RecoveryFixture()
     f.backing.arm(.reset, on: write ? 0x2A : 0x28)
@@ -1016,7 +1430,7 @@ private func aDeviceNotReadyForTheWholeWindowIsNeverUsedUnchecked(_ write: Bool)
     await f.disk.close()
 }
 
-@Test(arguments: [RecoveryBacking.Fault.status(8), .status(2, key: 6, asc: 0x2F)])
+@Test(.goldenTrace, arguments: [RecoveryBacking.Fault.status(8), .status(2, key: 6, asc: 0x2F)])
 private func anUnexecutedFirstCommandAfterALongReconnectionIsRetried(
     _ refusal: RecoveryBacking.Fault
 ) async throws {
@@ -1044,7 +1458,7 @@ private func anUnexecutedFirstCommandAfterALongReconnectionIsRetried(
     await f.disk.close()
 }
 
-@Test func queuedReadsShareTheirOutagesWindow() async throws {
+@Test(.goldenTrace) func queuedReadsShareTheirOutagesWindow() async throws {
     let f = try await RecoveryFixture()
     f.backing.change { $0.refusing = true }
     f.backing.arm(.drop, on: 0x28)
@@ -1068,7 +1482,7 @@ private func anUnexecutedFirstCommandAfterALongReconnectionIsRetried(
     await f.disk.close()
 }
 
-@Test(arguments: [false, true])
+@Test(.goldenTrace, arguments: [false, true])
 private func aStatusDeliveredWhileTheSessionEndsIsNeverSentAgain(_ deferred: Bool)
     async throws
 {
@@ -1101,7 +1515,8 @@ private func aStatusDeliveredWhileTheSessionEndsIsNeverSentAgain(_ deferred: Boo
 // LOGICAL UNIT FAILURE, announces 20-35 µs later that it drops all connections (event 3,
 // Time2Wait 5, Time2Retain 0), and closes the connection about 2 ms after that.
 
-@Test func aReadFailedByAStoppingTargetIsSentAgainAfterTheReconnection() async throws {
+@Test(.goldenTrace)
+func aReadFailedByAStoppingTargetIsSentAgainAfterTheReconnection() async throws {
     let f = try await RecoveryFixture()
     let time = f.time
     let recovering = f.recovering
@@ -1127,7 +1542,8 @@ private func aStatusDeliveredWhileTheSessionEndsIsNeverSentAgain(_ deferred: Boo
     await f.disk.close()
 }
 
-@Test func aReadFailedJustBeforeTheTargetDropsItsConnectionsGetsItsData() async throws {
+@Test(.goldenTrace)
+func aReadFailedJustBeforeTheTargetDropsItsConnectionsGetsItsData() async throws {
     let f = try await RecoveryFixture()
     let time = f.time
     let recovering = f.recovering
@@ -1149,7 +1565,8 @@ private func aStatusDeliveredWhileTheSessionEndsIsNeverSentAgain(_ deferred: Boo
     await f.disk.close()
 }
 
-@Test func aReadSentAgainOnAConnectionThatDropsIsRedoneAfterTheReconnection() async throws {
+@Test(.goldenTrace)
+func aReadSentAgainOnAConnectionThatDropsIsRedoneAfterTheReconnection() async throws {
     let f = try await RecoveryFixture()
     let time = f.time
     f.backing.arm(.sense(windowsLogicalUnitFailure), on: 0x28)
@@ -1168,7 +1585,7 @@ private func aStatusDeliveredWhileTheSessionEndsIsNeverSentAgain(_ deferred: Boo
     await f.disk.close()
 }
 
-@Test func aReadTheLogicalUnitKeepsFailingFailsWithinTheAttemptLimit() async throws {
+@Test(.goldenTrace) func aReadTheLogicalUnitKeepsFailingFailsWithinTheAttemptLimit() async throws {
     let f = try await RecoveryFixture()
     let time = f.time
     for _ in 0..<RemoteDisk.unexecutedAttemptLimit {
@@ -1196,7 +1613,7 @@ private func aStatusDeliveredWhileTheSessionEndsIsNeverSentAgain(_ deferred: Boo
     await f.disk.close()
 }
 
-@Test func aReadPausedWhileTheMacSleepsIsSentAgainAfterWaking() async throws {
+@Test(.goldenTrace) func aReadPausedWhileTheMacSleepsIsSentAgainAfterWaking() async throws {
     let f = try await RecoveryFixture()
     let time = f.time
     let recovering = f.recovering
@@ -1228,7 +1645,8 @@ private func aStatusDeliveredWhileTheSessionEndsIsNeverSentAgain(_ deferred: Boo
     await f.disk.close()
 }
 
-@Test func aResetConsumedWhileRevalidatingAnotherAttentionRedoesTheWrite() async throws {
+@Test(.goldenTrace)
+func aResetConsumedWhileRevalidatingAnotherAttentionRedoesTheWrite() async throws {
     let f = try await RecoveryFixture()
     let volume = LUNImageVolume(disk: f.disk, identifier: UUID())
     let payload = Data((0..<2048).map { UInt8(truncatingIfNeeded: $0 &* 5 &+ 9) })
@@ -1241,7 +1659,7 @@ private func aStatusDeliveredWhileTheSessionEndsIsNeverSentAgain(_ deferred: Boo
     await volume.shutdown()
 }
 
-@Test func aResetReportedOnTheFlushRedoesTheWrite() async throws {
+@Test(.goldenTrace) func aResetReportedOnTheFlushRedoesTheWrite() async throws {
     let f = try await RecoveryFixture()
     let volume = LUNImageVolume(disk: f.disk, identifier: UUID())
     let payload = Data((0..<2048).map { UInt8(truncatingIfNeeded: $0 &* 3 &+ 1) })
@@ -1253,7 +1671,7 @@ private func aStatusDeliveredWhileTheSessionEndsIsNeverSentAgain(_ deferred: Boo
     await volume.shutdown()
 }
 
-@Test func anAuthorizationRejectionThatClearsWithinItsLimitRecovers() async throws {
+@Test(.goldenTrace) func anAuthorizationRejectionThatClearsWithinItsLimitRecovers() async throws {
     let f = try await RecoveryFixture()
     // A restored portal group whose ACLs aren't restored yet.
     f.backing.scriptLogins([.reject(2, 2)])
@@ -1268,7 +1686,8 @@ private func aStatusDeliveredWhileTheSessionEndsIsNeverSentAgain(_ deferred: Boo
     await f.disk.close()
 }
 
-@Test func aPersistentAuthenticationRejectionStopsTheDiskAfterItsLimit() async throws {
+@Test(.goldenTrace)
+func aPersistentAuthenticationRejectionStopsTheDiskAfterItsLimit() async throws {
     let f = try await RecoveryFixture()
     f.backing.scriptLogins(Array(repeating: .reject(2, 1), count: 8))
     f.backing.arm(.drop, on: 0x28)
@@ -1295,7 +1714,7 @@ private func expectLatched(_ f: RecoveryFixture, _ expected: SessionRecoveryErro
         failure(try await finished(read, "a latched read")) as? SessionRecoveryError == expected)
 }
 
-@Test(arguments: Abandonment.allCases)
+@Test(.goldenTrace, arguments: Abandonment.allCases)
 private func abandoningWhileAskingAResetDeviceAgainStopsTheDiskAtOnce(_ how: Abandonment)
     async throws
 {
@@ -1333,7 +1752,7 @@ private func abandoningWhileAskingAResetDeviceAgainStopsTheDiskAtOnce(_ how: Aba
     await volume.shutdown()
 }
 
-@Test func aWriteAfterTheOutagesWindowExpiredLatchesTheDiskAtOnce() async throws {
+@Test(.goldenTrace) func aWriteAfterTheOutagesWindowExpiredLatchesTheDiskAtOnce() async throws {
     let f = try await RecoveryFixture()
     f.backing.change { $0.refusing = true }
     f.backing.arm(.drop, on: 0x28)
@@ -1351,7 +1770,7 @@ private func abandoningWhileAskingAResetDeviceAgainStopsTheDiskAtOnce(_ how: Aba
 
 // MARK: Flushes with nothing to make durable
 
-@Test func aFlushOfADiskThatWroteNothingIsNotSent() async throws {
+@Test(.goldenTrace) func aFlushOfADiskThatWroteNothingIsNotSent() async throws {
     let f = try await RecoveryFixture()
     let volume = LUNImageVolume(disk: f.disk, identifier: UUID())
     // Opening read the device but sent nothing that could sit in the target's cache.
@@ -1363,7 +1782,7 @@ private func abandoningWhileAskingAResetDeviceAgainStopsTheDiskAtOnce(_ how: Aba
     await volume.shutdown()
 }
 
-@Test func aDirtyFlushIsSentOnceAndALaterOneIsNot() async throws {
+@Test(.goldenTrace) func aDirtyFlushIsSentOnceAndALaterOneIsNot() async throws {
     let f = try await RecoveryFixture()
     try await f.disk.write(offset: 512, data: Data(repeating: 0x3C, count: 512))
     #expect(!f.disk.coverage.isClean)
@@ -1379,7 +1798,8 @@ private func abandoningWhileAskingAResetDeviceAgainStopsTheDiskAtOnce(_ how: Aba
     await f.disk.close()
 }
 
-@Test func aCleanFlushDuringAnOutageSucceedsAtOnceAndNeverStopsTheDisk() async throws {
+@Test(.goldenTrace)
+func aCleanFlushDuringAnOutageSucceedsAtOnceAndNeverStopsTheDisk() async throws {
     let f = try await RecoveryFixture()
     let volume = LUNImageVolume(disk: f.disk, identifier: UUID())
     #expect(
@@ -1409,7 +1829,7 @@ private func abandoningWhileAskingAResetDeviceAgainStopsTheDiskAtOnce(_ how: Aba
     await volume.shutdown()
 }
 
-@Test func aFlushWhoseAnswerCameAfterAReconnectionProvesNothing() async throws {
+@Test(.goldenTrace) func aFlushWhoseAnswerCameAfterAReconnectionProvesNothing() async throws {
     let f = try await RecoveryFixture()
     try await f.disk.write(offset: 0, data: Data(repeating: 0x4D, count: 512))
     f.backing.arm(.drop, on: 0x35)
@@ -1428,7 +1848,7 @@ private func abandoningWhileAskingAResetDeviceAgainStopsTheDiskAtOnce(_ how: Aba
     await f.disk.close()
 }
 
-@Test func aWriteRedoneAfterARestartIsCleanOnlyAfterItsOwnFlush() async throws {
+@Test(.goldenTrace) func aWriteRedoneAfterARestartIsCleanOnlyAfterItsOwnFlush() async throws {
     let f = try await RecoveryFixture()
     let volume = LUNImageVolume(disk: f.disk, identifier: UUID())
     let payload = Data((0..<2048).map { UInt8(truncatingIfNeeded: $0 &* 11 &+ 2) })
@@ -1494,7 +1914,8 @@ private func abandoningWhileAskingAResetDeviceAgainStopsTheDiskAtOnce(_ how: Aba
     #expect(coverage.isClean && coverage.cleanGeneration == redo)
 }
 
-@Test func aWriteAcknowledgedBeforeAReconnectionStaysDirtyAfterALaterFlush() async throws {
+@Test(.goldenTrace)
+func aWriteAcknowledgedBeforeAReconnectionStaysDirtyAfterALaterFlush() async throws {
     let f = try await RecoveryFixture()
     // Acknowledged in epoch 0, not flushed.
     try await f.disk.write(offset: 0, data: Data(repeating: 0x4E, count: 512))
@@ -1555,7 +1976,7 @@ func anUnsupersededGenerationOfAnEarlierEpochHoldsTheDiskDirty(_ pastTheLimit: B
 }
 
 /// A cancelled write that never reached a session has nothing to flush on a later connection.
-@Test func cancellingBeforeWriteAdmissionKeepsTheDiskClean() async throws {
+@Test(.goldenTrace) func cancellingBeforeWriteAdmissionKeepsTheDiskClean() async throws {
     let f = try await RecoveryFixture()
     let volume = LUNImageVolume(disk: f.disk, identifier: UUID())
     await f.first.drop()
@@ -1594,7 +2015,7 @@ func anUnsupersededGenerationOfAnEarlierEpochHoldsTheDiskDirty(_ pastTheLimit: B
 }
 
 /// A failed pre-read during a redo leaves the earlier writes unconfirmed.
-@Test func aFailedReadWhileRedoingAnIssuedWriteStopsTheDisk() async throws {
+@Test(.goldenTrace) func aFailedReadWhileRedoingAnIssuedWriteStopsTheDisk() async throws {
     let f = try await RecoveryFixture()
     let volume = LUNImageVolume(disk: f.disk, identifier: UUID())
     // 1 KiB at 256: each pass reads 0..<1536 (two READs), writes it (two WRITEs), flushes.
@@ -1630,7 +2051,7 @@ func anUnsupersededGenerationOfAnEarlierEpochHoldsTheDiskDirty(_ pastTheLimit: B
 
 private enum CleanLatch: String, CaseIterable { case abandoned, deviceChanged, deferred, closed }
 
-@Test(arguments: CleanLatch.allCases)
+@Test(.goldenTrace, arguments: CleanLatch.allCases)
 private func aStoppedDiskWithNothingToFlushStillReportsItsError(_ latch: CleanLatch) async throws {
     let f = try await RecoveryFixture()
     let volume = LUNImageVolume(disk: f.disk, identifier: UUID())
@@ -1674,7 +2095,7 @@ private func aStoppedDiskWithNothingToFlushStillReportsItsError(_ latch: CleanLa
     await volume.shutdown()
 }
 
-@Test func aSingleSessionDiskWhoseConnectionEndedStillFailsItsFlush() async throws {
+@Test(.goldenTrace) func aSingleSessionDiskWhoseConnectionEndedStillFailsItsFlush() async throws {
     let backing = RecoveryBacking()
     let connection = backing.makeConnection()
     try await connection.connect()
@@ -1699,7 +2120,7 @@ private func aStoppedDiskWithNothingToFlushStillReportsItsError(_ latch: CleanLa
     await disk.close()
 }
 
-@Test func aDiskWithoutAnIdentificationPageOpensAndReconnects() async throws {
+@Test(.goldenTrace) func aDiskWithoutAnIdentificationPageOpensAndReconnects() async throws {
     let backing = RecoveryBacking()
     // INQUIRY VPD 83h answers CHECK CONDITION, ILLEGAL REQUEST, from the first login on.
     backing.change { $0.designator = nil }
@@ -1719,7 +2140,8 @@ private func aStoppedDiskWithNothingToFlushStillReportsItsError(_ latch: CleanLa
 /// Reading the read-only control on a healthy read-only disk does what writing the writable
 /// control does on a writable one: the connection keeps working, and only a later loss is no
 /// longer recovered.
-@Test func theReadOnlyControlOnAHealthyDiskStopsOnlyALaterReconnection() async throws {
+@Test(.goldenTrace)
+func theReadOnlyControlOnAHealthyDiskStopsOnlyALaterReconnection() async throws {
     let f = try await RecoveryFixture()
     let disk = RemoteDisk(connection: f.recovering, readOnly: true, diagnostics: nil)
     let volume = LUNImageVolume(disk: disk, identifier: UUID())
@@ -1740,7 +2162,8 @@ private func aStoppedDiskWithNothingToFlushStillReportsItsError(_ latch: CleanLa
     await volume.shutdown()
 }
 
-@Test func imageEjectionNeedsFreshTargetSuccessAndCoverageOfEveryWriteEpoch() async throws {
+@Test(.goldenTrace)
+func imageEjectionNeedsFreshTargetSuccessAndCoverageOfEveryWriteEpoch() async throws {
     let f = try await RecoveryFixture()
     let before = f.opcodes.count
     try await f.disk.synchronizeForImageEjection()

@@ -161,7 +161,7 @@ private func opcode(_ operation: DiskOperation) -> UInt8 {
     }
 }
 
-@Test(arguments: DiskOperation.allCases)
+@Test(.goldenTrace, arguments: DiskOperation.allCases)
 private func aUnitAttentionIsRetriedWithoutAnotherProbe(_ operation: DiskOperation) async throws {
     // Commands cleared by another initiator: the device didn't run this command.
     var script = RetryScript()
@@ -178,7 +178,7 @@ private func aUnitAttentionIsRetriedWithoutAnotherProbe(_ operation: DiskOperati
 }
 
 @Test(
-    arguments: DiskOperation.allCases,
+    .goldenTrace, arguments: DiskOperation.allCases,
     [(UInt8(0x29), UInt8(0)), (0x2A, 9), (0x3F, 0x0E), (0x28, 0)])
 private func aDeviceAttentionReprobesAnUnchangedDiskThenRetries(
     _ operation: DiskOperation, _ code: (UInt8, UInt8)
@@ -209,7 +209,7 @@ private struct DeviceChange: Sendable, CustomStringConvertible {
     ]
 }
 
-@Test(arguments: DiskOperation.allCases, DeviceChange.all)
+@Test(.goldenTrace, arguments: DiskOperation.allCases, DeviceChange.all)
 private func aChangedDeviceAfterAResetLatchesTheDiskWithoutRetrying(
     _ operation: DiskOperation, _ change: DeviceChange
 ) async throws {
@@ -242,7 +242,7 @@ private func aChangedDeviceAfterAResetLatchesTheDiskWithoutRetrying(
     #expect(await session.state == .closed)
 }
 
-@Test func anUnknownOpeningProtectionStateMustStillMatchTheReprobe() async throws {
+@Test(.goldenTrace) func anUnknownOpeningProtectionStateMustStillMatchTheReprobe() async throws {
     let sense = attention(0x29)
     var script = RetryScript()
     try script.status(2, sense: sense)
@@ -257,7 +257,7 @@ private func aChangedDeviceAfterAResetLatchesTheDiskWithoutRetrying(
     #expect(await session.state == .closed)
 }
 
-@Test(arguments: DiskOperation.allCases, [UInt8(0x08), 0x28])
+@Test(.goldenTrace, arguments: DiskOperation.allCases, [UInt8(0x08), 0x28])
 private func busyAndTaskSetFullAreRetriedAfterABoundedBackoff(
     _ operation: DiskOperation, _ status: UInt8
 ) async throws {
@@ -286,7 +286,7 @@ private struct Exhaustion: Sendable, CustomStringConvertible {
     ]
 }
 
-@Test(arguments: DiskOperation.allCases, Exhaustion.all)
+@Test(.goldenTrace, arguments: DiskOperation.allCases, Exhaustion.all)
 private func exhaustedRetriesKeepTheOriginalFailureBehavior(
     _ operation: DiskOperation, _ failure: Exhaustion
 ) async throws {
@@ -305,7 +305,7 @@ private func exhaustedRetriesKeepTheOriginalFailureBehavior(
     #expect(await session.state == .closed)
 }
 
-@Test func theRetryWindowBoundsTheTotalBackoff() async throws {
+@Test(.goldenTrace) func theRetryWindowBoundsTheTotalBackoff() async throws {
     var script = RetryScript()
     try script.status(8)
     try script.status(8)
@@ -336,7 +336,7 @@ private struct Kept: Sendable, CustomStringConvertible {
     ]
 }
 
-@Test(arguments: Kept.all)
+@Test(.goldenTrace, arguments: Kept.all)
 private func otherWriteFailuresAreNeverRetried(_ failure: Kept) async throws {
     var script = RetryScript()
     try script.status(failure.status, sense: failure.sense)
@@ -351,7 +351,7 @@ private func otherWriteFailuresAreNeverRetried(_ failure: Kept) async throws {
     #expect(await session.state == .closed)
 }
 
-@Test(arguments: [DiskOperation.write, .synchronize])
+@Test(.goldenTrace, arguments: [DiskOperation.write, .synchronize])
 private func aDeferredUnitAttentionStillLatchesWithoutARetry(_ operation: DiskOperation)
     async throws
 {
@@ -373,7 +373,7 @@ private func aDeferredUnitAttentionStillLatchesWithoutARetry(_ operation: DiskOp
 // service stops reports it. SessionRecoveryTests covers the lost connection that follows.
 private let logicalUnitFailure = Data(windowsLogicalUnitFailure)
 
-@Test func aReadsLogicalUnitFailureIsSentAgainAfterTheBusyBackoff() async throws {
+@Test(.goldenTrace) func aReadsLogicalUnitFailureIsSentAgainAfterTheBusyBackoff() async throws {
     var script = RetryScript()
     try script.status(2, sense: logicalUnitFailure)
     try script.status(2, sense: logicalUnitFailure)
@@ -389,7 +389,8 @@ private let logicalUnitFailure = Data(windowsLogicalUnitFailure)
     #expect(await session.state == .closed)
 }
 
-@Test func aPersistentLogicalUnitFailureFailsTheReadWithTheOriginalError() async throws {
+@Test(.goldenTrace)
+func aPersistentLogicalUnitFailureFailsTheReadWithTheOriginalError() async throws {
     var script = RetryScript()
     for _ in 0..<3 { try script.status(2, sense: logicalUnitFailure) }
     try script.logout()
@@ -415,7 +416,7 @@ private struct Paused: Sendable, CustomStringConvertible {
     ]
 }
 
-@Test(arguments: Paused.all)
+@Test(.goldenTrace, arguments: Paused.all)
 private func aPauseTheMacSleepsThroughDoesNotUseUpTheRetryWindow(_ paused: Paused)
     async throws
 {
@@ -436,7 +437,7 @@ private func aPauseTheMacSleepsThroughDoesNotUseUpTheRetryWindow(_ paused: Pause
     #expect(await session.state == .closed)
 }
 
-@Test func countedWithTheTimeAsleepTheSamePauseWouldEndTheRetryWindow() async throws {
+@Test(.goldenTrace) func countedWithTheTimeAsleepTheSamePauseWouldEndTheRetryWindow() async throws {
     var script = RetryScript()
     try script.status(2, sense: logicalUnitFailure)
     try script.logout()
@@ -451,7 +452,7 @@ private func aPauseTheMacSleepsThroughDoesNotUseUpTheRetryWindow(_ paused: Pause
     #expect(await session.state == .closed)
 }
 
-@Test func awakeTimePastTheRetryWindowEndsItWithoutAnotherAttempt() async throws {
+@Test(.goldenTrace) func awakeTimePastTheRetryWindowEndsItWithoutAnotherAttempt() async throws {
     var script = RetryScript()
     try script.status(2, sense: logicalUnitFailure)
     try script.logout()
@@ -488,7 +489,7 @@ private struct ReadFailure: Sendable, CustomStringConvertible {
     ]
 }
 
-@Test(arguments: ReadFailure.all)
+@Test(.goldenTrace, arguments: ReadFailure.all)
 private func otherHardwareErrorsOfAReadAreNeverRetried(_ failure: ReadFailure) async throws {
     var script = RetryScript()
     try script.status(2, sense: failure.sense)
@@ -507,7 +508,7 @@ private func otherHardwareErrorsOfAReadAreNeverRetried(_ failure: ReadFailure) a
     #expect(await session.state != .ready)
 }
 
-@Test(arguments: [DiskOperation.write, .synchronize])
+@Test(.goldenTrace, arguments: [DiskOperation.write, .synchronize])
 private func aLogicalUnitFailureOfAWriteOrFlushStillLatchesWithoutARetry(
     _ operation: DiskOperation
 ) async throws {
@@ -555,7 +556,8 @@ private func aLogicalUnitFailureOfAWriteOrFlushStillLatchesWithoutARetry(
     }
 }
 
-@Test func theShippingDiskRetainsNoWritePayloadButKeepsItsIncidentLatch() async throws {
+@Test(.goldenTrace)
+func theShippingDiskRetainsNoWritePayloadButKeepsItsIncidentLatch() async throws {
     let sense = Data([0x72, 3, 0x0C, 0, 0, 0, 0, 0])
     var script = RetryScript()
     try script.written()

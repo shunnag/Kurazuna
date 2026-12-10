@@ -1,0 +1,45 @@
+{
+  "arguments" : [
+    "mixed"
+  ],
+  "connections" : [
+    {
+      "connection" : 0,
+      "events" : [
+        "# connect",
+        "> Login I T csg=0 nsg=1 tsih=0 cid=0 itt=t0 cmdSN=+0 expStatSN=+0 dsl=109 keys=InitiatorName,SessionType,AuthMethod,TargetName",
+        "< Login-Response T csg=0 nsg=1 itt=t0 status=0x00/0x00 dsl=39 keys=AuthMethod,TargetPortalGroupTag",
+        "> Login I T csg=1 nsg=3 tsih=0 cid=0 itt=t0 cmdSN=+0 expStatSN=+1 dsl=299 keys=HeaderDigest,DataDigest,MaxRecvDataSegmentLength,MaxConnections,InitialR2T,ImmediateData,MaxBurstLength,FirstBurstLength,MaxOutstandingR2T,DataPDUInOrder,DataSequenceInOrder,ErrorRecoveryLevel,DefaultTime2Wait,DefaultTime2Retain",
+        "< Login-Response T csg=1 nsg=3 itt=t0 status=0x00/0x00 dsl=282 keys=HeaderDigest,DataDigest,MaxRecvDataSegmentLength,MaxConnections,InitialR2T,ImmediateData,MaxBurstLength,FirstBurstLength,MaxOutstandingR2T,DataPDUInOrder,DataSequenceInOrder,ErrorRecoveryLevel,DefaultTime2Wait,DefaultTime2Retain",
+        "> SCSI-Command F R attr=SIMPLE lun=0 itt=t1 edtl=96 cmdSN=+0 expStatSN=+2 cdb=12000000600000000000000000000000 dsl=0",
+        "< Data-In F U S status=0x00 lun=0 itt=t1 dataSN=0 offset=0 dsl=36 residual=60",
+        "> SCSI-Command F R attr=SIMPLE lun=0 itt=t2 edtl=32 cmdSN=+1 expStatSN=+3 cdb=9e100000000000000000000000200000 dsl=0",
+        "< Data-In F S status=0x00 lun=0 itt=t2 dataSN=0 offset=0 dsl=32",
+        "> SCSI-Command F R attr=SIMPLE lun=0 itt=t3 edtl=8 cmdSN=+2 expStatSN=+4 cdb=5a083f00000000000800000000000000 dsl=0",
+        "< Data-In F S status=0x00 lun=0 itt=t3 dataSN=0 offset=0 dsl=8",
+        "> SCSI-Command F R attr=SIMPLE lun=0 itt=t4 edtl=65535 cmdSN=+3 expStatSN=+5 cdb=120183ffff0000000000000000000000 dsl=0",
+        "< Data-In F U S status=0x00 lun=0 itt=t4 dataSN=0 offset=0 dsl=16 residual=65519",
+        "> SCSI-Command F R attr=SIMPLE lun=0 itt=t5 edtl=131072 cmdSN=+4 expStatSN=+6 cdb=28000000000000002000000000000000 dsl=0",
+        "< Data-In F S status=0x00 lun=0 itt=t5 dataSN=0 offset=0 dsl=131072",
+        "> SCSI-Command F R attr=SIMPLE lun=0 itt=t6 edtl=65536 cmdSN=+5 expStatSN=+7 cdb=28000000007000001000000000000000 dsl=0",
+        "< Data-In F S status=0x00 lun=0 itt=t6 dataSN=0 offset=0 dsl=65536",
+        "> SCSI-Command F R attr=SIMPLE lun=0 itt=t7 edtl=65536 cmdSN=+6 expStatSN=+8 cdb=28000000007000001000000000000000 dsl=0",
+        "< Data-In F S status=0x00 lun=0 itt=t7 dataSN=0 offset=0 dsl=65536",
+        "> SCSI-Command F R attr=SIMPLE lun=0 itt=t8 edtl=24576 cmdSN=+7 expStatSN=+9 cdb=28000000000000000600000000000000 dsl=0",
+        "< Data-In F S status=0x00 lun=0 itt=t8 dataSN=0 offset=0 dsl=24576",
+        "> SCSI-Command F R attr=SIMPLE lun=0 itt=t9 edtl=20480 cmdSN=+8 expStatSN=+10 cdb=28000000007b00000500000000000000 dsl=0",
+        "< Data-In F S status=0x00 lun=0 itt=t9 dataSN=0 offset=0 dsl=20480",
+        "> SCSI-Command F R attr=SIMPLE lun=0 itt=t10 edtl=4096 cmdSN=+9 expStatSN=+11 cdb=28000000000600000100000000000000 dsl=0",
+        "< Data-In F S status=0x00 lun=0 itt=t10 dataSN=0 offset=0 dsl=4096",
+        "> SCSI-Command F R attr=SIMPLE lun=0 itt=t11 edtl=4096 cmdSN=+10 expStatSN=+12 cdb=28000000003d00000100000000000000 dsl=0",
+        "< Data-In F S status=0x00 lun=0 itt=t11 dataSN=0 offset=0 dsl=4096",
+        "> Logout I reason=0 cid=0 itt=t12 cmdSN=+11 expStatSN=+13",
+        "< Logout-Response response=0x00 itt=t12",
+        "# close"
+      ],
+      "target" : 0
+    }
+  ],
+  "format" : 1,
+  "test" : "TrueFourKnWriteAdmissionTests/theExtensionAndTheAppAdmitTheSameTrueFourKnMedia(_:)"
+}

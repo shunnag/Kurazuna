@@ -44,7 +44,7 @@ extension MountResourceStore {
 /// Every writable record carries a one-time write offer for the extension. Only a store that
 /// excludes native SCSI writers also holds a machine-wide reservation for it, retired after
 /// proven ejection. Without the native route nothing outlives the record: once the caller has
-/// proven the resources absent, any process can remove it, as build 205 did.
+/// proven the resources absent, any process can remove it, as Kurazuna 1.0 beta 1 did.
 public actor KeychainMountResourceStore: MountResourceStore {
     private let accessGroup: String?
     private let identity: ApplicationIdentity
@@ -151,7 +151,7 @@ public actor KeychainMountResourceStore: MountResourceStore {
         -> (descriptor: ConnectionDescriptor, id: UUID?)
     {
         let data = try items.read(query(reference))
-        // Internal build 261 used the first envelope. Its consumed rows remain readable
+        // An earlier development build used the first envelope. Its consumed rows remain readable
         // for recovery. They do not carry the new "available" gate for write admission.
         let prefixes = ["KurazunaWrite/2\n", "KurazunaWrite/1\n"].map { Data($0.utf8) }
         guard let prefix = prefixes.first(where: { data.starts(with: $0) }) else {

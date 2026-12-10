@@ -4,7 +4,7 @@ import Network
 import Synchronization
 import Testing
 
-@testable import ISCSINetwork
+@_spi(Validation) @testable import ISCSINetwork
 
 /// A loopback peer that accepts one connection and reads only when asked.
 private final class ResetPeer: Sendable {
@@ -178,5 +178,31 @@ private func peerConnected(_ peer: ResetPeer) async throws {
     let (received, ending) = await peer.drain()
     #expect(received == 1024)
     #expect(ending == .endOfStream)
+    peer.stop()
+}
+
+/// `PinnedBrokerTransport` resets its connection as `TCPTransport` does, instead of falling back
+/// to `ByteTransport`'s default `reset()`, which is the graceful `close()`. A plain loopback
+/// connection stands in for the TLS one, so no TLS handshake runs here; the reset is the
+/// connection's.
+@Test func aPinnedBrokerTransportsResetEndsItsConnectionWithAReset() async throws {
+    let peer = try ResetPeer()
+    let connection = try TCPTransport(
+        portal: try await peer.start(), timeout: 5, waitForConnectivity: false)
+    try await connection.connect()
+    try await peerConnected(peer)
+    let transport: any ByteTransport = PinnedBrokerTransport(
+        connection,
+        negotiation: BrokerTLSNegotiation(
+            protocolVersion: 0, cipherSuite: 0, applicationProtocol: "", leafPinVerified: false))
+    // Far more than the socket buffers hold while the peer doesn't read.
+    let payload = Data(count: 32 << 20)
+    let send = Task { try await transport.send(payload) }
+    try await Task.sleep(for: .milliseconds(200))
+    await transport.reset()
+    _ = await send.result
+    let (received, ending) = await peer.drain(quietLimit: .seconds(1))
+    #expect(received < payload.count)
+    #expect(ending == .failed(.posix(.ECONNRESET)) || ending == .silent)
     peer.stop()
 }

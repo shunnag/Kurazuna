@@ -2,7 +2,7 @@ import Foundation
 import zlib
 
 /// Which contents a writable true-4Kn image may present. Mac OS Extended on 4096-byte sectors
-/// reported synchronized data that the target never kept (DRV015), so any HFS+ keeps the whole
+/// reported synchronized data that the target never kept, so any HFS+ keeps the whole
 /// medium read-only. Only a GUID partition map in 4096-byte units whose copies agree, with at
 /// least one APFS or exFAT volume and otherwise only an EFI system or Microsoft reserved
 /// partition, is writable; anything not positively recognized stays read-only. The extension

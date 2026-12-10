@@ -213,8 +213,8 @@ private func explicitReadOnlyRecoveryConnectsOnlyTheRequestedDisk(_ failure: Rec
         #expect(
             model.issue?.message
                 == (failure == .hfsPlusOn4Kn
-                    ? "This disk uses 4K sectors and contains a Mac OS Extended volume. Kurazuna can write to 4K-sector disks only when every volume is APFS or ExFAT. You can connect read-only to view and copy files."
-                    : "Kurazuna can write to 4K-sector disks only when they use a GUID partition map and every volume is APFS or ExFAT. You can connect read-only to view and copy files.")
+                    ? "This disk uses 4K sectors and contains a Mac OS Extended volume. Kurazuna can write to 4K-sector disks only when every volume other than an EFI system partition is APFS or ExFAT. You can connect read-only to view and copy files."
+                    : "Kurazuna can write to 4K-sector disks only when they use a GUID partition map and every volume other than an EFI system partition is APFS or ExFAT. You can connect read-only to view and copy files.")
         )
     }
     model.confirmReadOnlyConnection(request)
@@ -237,11 +237,11 @@ private func explicitReadOnlyRecoveryConnectsOnlyTheRequestedDisk(_ failure: Rec
 @Test(arguments: [
     (
         AttachmentError.readOnlyHFSPlusRequired,
-        "This disk uses 4K sectors and contains a Mac OS Extended volume. Kurazuna can write to 4K-sector disks only when every volume is APFS or ExFAT. To view and copy files, choose Connect Read-Only from the Connect menu."
+        "This disk uses 4K sectors and contains a Mac OS Extended volume. Kurazuna can write to 4K-sector disks only when every volume other than an EFI system partition is APFS or ExFAT. To view and copy files, choose Connect Read-Only from the Connect menu."
     ),
     (
         AttachmentError.readOnlyContentRequired,
-        "Kurazuna can write to 4K-sector disks only when they use a GUID partition map and every volume is APFS or ExFAT. To view and copy files, choose Connect Read-Only from the Connect menu."
+        "Kurazuna can write to 4K-sector disks only when they use a GUID partition map and every volume other than an EFI system partition is APFS or ExFAT. To view and copy files, choose Connect Read-Only from the Connect menu."
     ),
 ])
 @MainActor

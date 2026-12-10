@@ -1,0 +1,41 @@
+{
+  "arguments" : [
+    "4096",
+    "true"
+  ],
+  "connections" : [
+    {
+      "connection" : 0,
+      "events" : [
+        "> Login I T csg=0 nsg=1 tsih=0 cid=0 itt=t0 cmdSN=+0 expStatSN=+0 dsl=109 keys=InitiatorName,SessionType,AuthMethod,TargetName",
+        "< Login-Response T csg=0 nsg=1 itt=t0 status=0x00/0x00 dsl=39 keys=AuthMethod,TargetPortalGroupTag",
+        "> Login I T csg=1 nsg=3 tsih=0 cid=0 itt=t0 cmdSN=+0 expStatSN=+1 dsl=299 keys=HeaderDigest,DataDigest,MaxRecvDataSegmentLength,MaxConnections,InitialR2T,ImmediateData,MaxBurstLength,FirstBurstLength,MaxOutstandingR2T,DataPDUInOrder,DataSequenceInOrder,ErrorRecoveryLevel,DefaultTime2Wait,DefaultTime2Retain",
+        "< Login-Response T csg=1 nsg=3 itt=t0 status=0x00/0x00 dsl=282 keys=HeaderDigest,DataDigest,MaxRecvDataSegmentLength,MaxConnections,InitialR2T,ImmediateData,MaxBurstLength,FirstBurstLength,MaxOutstandingR2T,DataPDUInOrder,DataSequenceInOrder,ErrorRecoveryLevel,DefaultTime2Wait,DefaultTime2Retain",
+        "> SCSI-Command F R attr=SIMPLE lun=0 itt=t1 edtl=8192 cmdSN=+0 expStatSN=+2 cdb=28000000000000000200000000000000 dsl=0",
+        "< Data-In F S status=0x00 lun=0 itt=t1 dataSN=0 offset=0 dsl=8192",
+        "> SCSI-Command F R attr=SIMPLE lun=0 itt=t2 edtl=8192 cmdSN=+1 expStatSN=+3 cdb=28000000000200000200000000000000 dsl=0",
+        "< Data-In F S status=0x00 lun=0 itt=t2 dataSN=0 offset=0 dsl=8192",
+        "> SCSI-Command F R attr=SIMPLE lun=0 itt=t3 edtl=8192 cmdSN=+2 expStatSN=+4 cdb=28000000000400000200000000000000 dsl=0",
+        "< Data-In F S status=0x00 lun=0 itt=t3 dataSN=0 offset=0 dsl=8192",
+        "> SCSI-Command F W attr=SIMPLE lun=0 itt=t4 edtl=8192 cmdSN=+3 expStatSN=+5 cdb=2a000000000000000200000000000000 dsl=0",
+        "< R2T lun=0 itt=t4 ttt=x0 r2tSN=0 offset=0 length=8192",
+        "> Data-Out F lun=0 itt=t4 ttt=x0 expStatSN=+5 dataSN=0 offset=0 dsl=8192 hash=d30888b045c3d387",
+        "< SCSI-Response response=0x00 status=0x00 itt=t4 dsl=0",
+        "> SCSI-Command F W attr=SIMPLE lun=0 itt=t5 edtl=8192 cmdSN=+4 expStatSN=+6 cdb=2a000000000200000200000000000000 dsl=0",
+        "< R2T lun=0 itt=t5 ttt=x0 r2tSN=0 offset=0 length=8192",
+        "> Data-Out F lun=0 itt=t5 ttt=x0 expStatSN=+6 dataSN=0 offset=0 dsl=8192 hash=2ef1444bc950050c",
+        "< SCSI-Response response=0x00 status=0x00 itt=t5 dsl=0",
+        "> SCSI-Command F W attr=SIMPLE lun=0 itt=t6 edtl=8192 cmdSN=+5 expStatSN=+7 cdb=2a000000000400000200000000000000 dsl=0",
+        "< R2T lun=0 itt=t6 ttt=x0 r2tSN=0 offset=0 length=8192",
+        "> Data-Out F lun=0 itt=t6 ttt=x0 expStatSN=+7 dataSN=0 offset=0 dsl=8192 hash=ba844c455c6ec897",
+        "< SCSI-Response response=0x00 status=0x00 itt=t6 dsl=0",
+        "> Logout I reason=0 cid=0 itt=t7 cmdSN=+6 expStatSN=+8",
+        "< Logout-Response response=0x00 itt=t7",
+        "# close"
+      ],
+      "target" : 0
+    }
+  ],
+  "format" : 1,
+  "test" : "RemoteDiskSplitWriteTests/splitWriteHealthyControl(_:_:)"
+}

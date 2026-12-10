@@ -135,7 +135,7 @@ final class FileViewMounts: Sendable {
         return try result.get()
     }
 
-    /// Only tested source layouts may call this while general 4Kn writes remain disabled.
+    /// Only tested source layouts may call this while writes to 4Kn HFS+ remain disabled.
     func publish(
         connection: UUID, member: ImageMountRoot, child: String, image: URL, imageIdentity: Data,
         module: String, runner: SystemAttachmentBackend.MountRunner,

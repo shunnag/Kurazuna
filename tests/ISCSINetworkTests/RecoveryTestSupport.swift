@@ -160,6 +160,14 @@ final class RecoveryBacking: @unchecked Sendable {
         /// applied only by `completeQueuedWrites()`, which may come after later commands from
         /// other connections, as tgt applied a terminated session's write.
         case queue(dropping: Bool)
+        /// Answer with CHECK CONDITION and this sense without running the command, then at once
+        /// announce that the target drops this connection (event 2, Time2Wait 2), both in one
+        /// segment. Armed for Data-Out, the frame carrying F answers. How the send that carried
+        /// the command or that frame returns is `senseThenDropSendHold`.
+        case senseThenDrop(sense: [UInt8])
+        /// As `senseThenDrop`, but the command runs and is answered GOOD: a WRITE's data is
+        /// applied, a SYNCHRONIZE CACHE makes the cache stable.
+        case goodThenDrop
     }
     enum Phase: Sendable, Equatable { case command, dataOut }
     private struct Trigger {
@@ -171,6 +179,10 @@ final class RecoveryBacking: @unchecked Sendable {
 
     static let blockSize = 512
     static let naa: [UInt8] = [1, 3, 0, 8, 0x50, 0, 0, 0, 0, 0, 0, 1]
+
+    /// This target in the wire trace of the test case that made it, if that case records one
+    /// (GoldenTrace.swift). Every connection records there, whichever task makes it.
+    let trace = WireTraceTarget.make()
 
     private let lock = NSLock()
     private var cache: Data
@@ -205,6 +217,44 @@ final class RecoveryBacking: @unchecked Sendable {
     /// While set, every command other than INQUIRY reports NOT READY (02h/04h), after any
     /// fault or pending unit attention.
     var notReady = false
+    /// How the target's answers advertise the command window (MaxCmdSN). An initiator never
+    /// lowers MaxCmdSN, so a window closes only behind `single`.
+    enum CommandWindow: Sendable, Equatable {
+        /// ExpCmdSN + 1024; the Login answers advertise 32.
+        case wide
+        /// ExpCmdSN, from the Login answers on: room for the next command only.
+        case single
+        /// ExpCmdSN − 1: no new command until a later answer opens the window again.
+        case closed
+    }
+    var commandWindow = CommandWindow.wide
+    /// How the send that triggered `senseThenDrop` or `goodThenDrop` returns, after its frames
+    /// were taken and answered.
+    enum SenseThenDropSendHold: Sendable {
+        /// At once, as before.
+        case none
+        /// Not before the connection is closed or reset (then it throws, as a cancelled
+        /// connection's pending send does), or before `cap` (then it returns normally).
+        case untilClose(cap: Duration)
+        /// Once the receiver has read the status and the event (then it returns normally,
+        /// unless the connection was closed first).
+        case drained
+        /// Once the receiver has read the status and the event, then normally even when the
+        /// connection was closed meanwhile, as a send whose bytes the stack had processed
+        /// before its connection was cancelled.
+        case returnsOnceRead
+    }
+    private var sendHold = SenseThenDropSendHold.none
+    private var sendEndings: [String] = []
+    var senseThenDropSendHold: SenseThenDropSendHold { lock.withLock { sendHold } }
+    func setSenseThenDropSendHold(_ hold: SenseThenDropSendHold) {
+        lock.withLock { sendHold = hold }
+    }
+    /// How each held send ended: "closed", "cap", "drained", "drainCap", "read" or "readCap".
+    func noteSenseThenDropSendEnding(_ ending: String) {
+        lock.withLock { sendEndings.append(ending) }
+    }
+    var senseThenDropSendEndings: [String] { lock.withLock { sendEndings } }
 
     init(fill: UInt8 = 0x11) {
         cache = Data(repeating: fill, count: 524_288)
@@ -384,6 +434,16 @@ final class RecoveryBacking: @unchecked Sendable {
     var group: UInt16 { lock.withLock { portalGroupTag } }
     var heartbeats: Bool { lock.withLock { answersHeartbeats } }
     var becomingReady: Bool { lock.withLock { notReady } }
+    var window: CommandWindow { lock.withLock { commandWindow } }
+
+    /// The MaxCmdSN an answer advertises along with ExpCmdSN `expected`.
+    func maximumCommand(expected: UInt32) -> UInt32 {
+        switch window {
+        case .wide: expected &+ 1024
+        case .single: expected
+        case .closed: expected &- 1
+        }
+    }
 
     func abortIdentityQuery() -> Bool {
         lock.withLock {
@@ -411,6 +471,8 @@ actor RecoveryConnection: ConnectableByteTransport {
     private var acknowledgedResets = 0
     private var expected: UInt32 = 1
     private var pendingWrite: (cdb: [UInt8], tag: UInt32, exp: UInt32)?
+    /// The send in progress triggered `senseThenDrop` or `goodThenDrop`.
+    private var holdAfterTrigger = false
     /// The connection ends once everything queued was read.
     private var closesWhenDrained = false
     private(set) var isClosed = false
@@ -428,6 +490,7 @@ actor RecoveryConnection: ConnectableByteTransport {
     private var receiveTimer: UUID?
     private var receiveExpired = false
     private var heldLogin: [UInt8]?
+    private let tap: WireTap?
     static let pingTransferTag: UInt32 = 0x5049_4E47
 
     init(
@@ -438,11 +501,16 @@ actor RecoveryConnection: ConnectableByteTransport {
         self.index = index
         self.operationTimeout = operationTimeout
         self.clock = clock
+        tap = backing.trace?.connection(index)
     }
 
     func connect() async throws {
         login = backing.nextLogin()
-        if login == .refuse { throw NWError.posix(.ECONNREFUSED) }
+        if login == .refuse {
+            tap?.mark("connect refused")
+            throw NWError.posix(.ECONNREFUSED)
+        }
+        tap?.mark("connect")
     }
 
     /// Sends an asynchronous message, such as 2 (drop this connection) with its Time2Wait.
@@ -454,7 +522,7 @@ actor RecoveryConnection: ConnectableByteTransport {
         header[36] = event
         header.put(parameter2, at: 40)
         header.put(parameter3, at: 42)
-        queue.append(try PDU(header: header).encoded())
+        deliver(try PDU(header: header).encoded())
         stat += 1
         if closing { closesWhenDrained = true }
         waiter?.resume()
@@ -463,12 +531,60 @@ actor RecoveryConnection: ConnectableByteTransport {
 
     /// Ends the connection from the target's side, as a network failure would.
     func drop() {
+        if !isClosed { tap?.mark("drop") }
         isClosed = true
         waiter?.resume()
         waiter = nil
     }
 
     func send(_ data: Data) async throws {
+        // A send unit carries several Data-Out frames: take them one at a time.
+        let frames = try FrameSplitter.rawFrames(data, digests: DigestPolicy())
+        for (position, frame) in frames.enumerated() {
+            tap?.initiator(frame, continuingSend: position > 0, refused: isClosed)
+            try await takeFrame(frame)
+        }
+        if holdAfterTrigger {
+            holdAfterTrigger = false
+            try await holdSendAfterTrigger()
+        }
+    }
+
+    /// See `RecoveryBacking.SenseThenDropSendHold`.
+    private func holdSendAfterTrigger() async throws {
+        switch backing.senseThenDropSendHold {
+        case .none:
+            return
+        case .untilClose(let cap):
+            let deadline = ContinuousClock.now.advanced(by: cap)
+            while !isClosed, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(1))
+            }
+            if isClosed {
+                backing.noteSenseThenDropSendEnding("closed")
+                throw ProtocolError.connectionClosed
+            }
+            backing.noteSenseThenDropSendEnding("cap")
+        case .drained:
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while !queue.isEmpty, !isClosed, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(1))
+            }
+            if isClosed {
+                backing.noteSenseThenDropSendEnding("closed")
+                throw ProtocolError.connectionClosed
+            }
+            backing.noteSenseThenDropSendEnding(queue.isEmpty ? "drained" : "drainCap")
+        case .returnsOnceRead:
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while !queue.isEmpty, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(1))
+            }
+            backing.noteSenseThenDropSendEnding(queue.isEmpty ? "read" : "readCap")
+        }
+    }
+
+    private func takeFrame(_ data: Data) async throws {
         guard !isClosed else { throw ProtocolError.connectionClosed }
         let bytes = Array(data)
         switch bytes[0] & 0x3F {
@@ -500,7 +616,17 @@ actor RecoveryConnection: ConnectableByteTransport {
     func ping() throws {
         var header = base(opcode: 0x20, tag: UInt32.max, exp: expected)
         header.put(Self.pingTransferTag, at: 20)
-        queue.append(try PDU(header: header).encoded())
+        deliver(try PDU(header: header).encoded())
+        waiter?.resume()
+        waiter = nil
+    }
+
+    /// Sends a NOP-In that asks for no answer, so the initiator reads the command window as
+    /// it now stands (`RecoveryBacking.commandWindow`). StatSN does not advance.
+    func announceCommandWindow() throws {
+        var header = base(opcode: 0x20, tag: UInt32.max, exp: expected)
+        header.put(UInt32.max, at: 20)
+        deliver(try PDU(header: header).encoded())
         waiter?.resume()
         waiter = nil
     }
@@ -533,6 +659,7 @@ actor RecoveryConnection: ConnectableByteTransport {
 
     private func expireReceive(_ token: UUID) {
         guard receiveTimer == token else { return }
+        tap?.mark("receive timeout")
         transportTimeouts += 1
         receiveExpired = true
         isClosed = true
@@ -549,11 +676,15 @@ actor RecoveryConnection: ConnectableByteTransport {
         let data = Data(queue[0].prefix(maximumLength))
         queue[0].removeFirst(data.count)
         if queue[0].isEmpty { queue.removeFirst() }
-        if queue.isEmpty, closesWhenDrained { isClosed = true }
+        if queue.isEmpty, closesWhenDrained {
+            tap?.mark("drop")
+            isClosed = true
+        }
         return data
     }
 
     func close() {
+        if !isClosed { tap?.mark("close") }
         isClosed = true
         waiter?.resume()
         waiter = nil
@@ -561,7 +692,10 @@ actor RecoveryConnection: ConnectableByteTransport {
 
     /// The initiator gives up the connection: whatever it had not sent is discarded.
     func reset() {
-        if !wasReset { backing.note(.reset(index)) }
+        if !wasReset {
+            backing.note(.reset(index))
+            tap?.mark("reset")
+        }
         wasReset = true
         close()
     }
@@ -592,8 +726,11 @@ actor RecoveryConnection: ConnectableByteTransport {
             return
         case .failSend:
             drop()
+            tap?.mark("send fails: ECONNRESET")
             throw NWError.posix(.ECONNRESET)
-        case .failSendLocally: throw NWError.posix(.ENETDOWN)
+        case .failSendLocally:
+            tap?.mark("send fails: ENETDOWN")
+            throw NWError.posix(.ENETDOWN)
         case .accept, .refuse, .reject, .atFinalStage, .malformedFirstResponse: break
         }
         if case .reject(let statusClass, let detail) = outcome {
@@ -603,7 +740,7 @@ actor RecoveryConnection: ConnectableByteTransport {
             header.put(UInt32(1), at: 16)
             header[36] = statusClass
             header[37] = detail
-            queue.append(try PDU(header: header).encoded())
+            deliver(try PDU(header: header).encoded())
             return
         }
         var responses = try loginFixtures(normal: true)
@@ -621,7 +758,15 @@ actor RecoveryConnection: ConnectableByteTransport {
         } else {
             backing.noteLogin()
         }
-        queue.append(responses[min(loginStep, 1)])
+        if backing.window != .wide {
+            // The Login answers carry ExpCmdSN 1; MaxCmdSN as the window asks.
+            for index in responses.indices {
+                var bytes = Array(responses[index])
+                bytes.put(backing.maximumCommand(expected: 1), at: 32)
+                responses[index] = Data(bytes)
+            }
+        }
+        deliver(responses[min(loginStep, 1)])
         loginStep += 1
     }
 
@@ -661,6 +806,13 @@ actor RecoveryConnection: ConnectableByteTransport {
                 opcode: 0x21, tag: tag, exp: exp, data: Data([0, UInt8(sense.count)] + sense),
                 status: 2)
             try sendAsyncEvent(3, parameter2: time2Wait, closing: true)
+            return
+        case .senseThenDrop(let sense)?:
+            try respondThenDrop(tag: tag, exp: exp, sense: sense)
+            return
+        case .goodThenDrop?:
+            if [UInt8(0x35), 0x91].contains(cdb[0]) { backing.synchronize() }
+            try respondThenDrop(tag: tag, exp: exp, sense: nil)
             return
         case .attentions?, .reset?, nil: break
         }
@@ -760,7 +912,7 @@ actor RecoveryConnection: ConnectableByteTransport {
             var header = base(opcode: 0x31, tag: tag, exp: exp)
             header.put(UInt32(9), at: 20)
             header.put(bytes.uint32(at: 20), at: 44)
-            queue.append(try PDU(header: header).encoded())
+            deliver(try PDU(header: header).encoded())
         case 0x35, 0x91:
             backing.synchronize()
             try respond(opcode: 0x21, tag: tag, exp: exp)
@@ -783,6 +935,19 @@ actor RecoveryConnection: ConnectableByteTransport {
         case .queue(let dropping)?:
             backing.enqueue(Data(bytes[48..<(48 + length)]), at: offset)
             if dropping { drop() }
+            return
+        case .senseThenDrop(let sense)?:
+            if bytes[1] & 0x80 != 0 {
+                pendingWrite = nil
+                try respondThenDrop(tag: pending.tag, exp: pending.exp, sense: sense)
+            }
+            return
+        case .goodThenDrop?:
+            backing.write(Data(bytes[48..<(48 + length)]), at: offset)
+            if bytes[1] & 0x80 != 0 {
+                pendingWrite = nil
+                try respondThenDrop(tag: pending.tag, exp: pending.exp, sense: nil)
+            }
             return
         case .reset?, .deferred?, .status?, .attentions?, .statusThenLogoutRequest?, .sense?,
             .senseThenDropAll?, nil:
@@ -808,7 +973,7 @@ actor RecoveryConnection: ConnectableByteTransport {
         var header = base(opcode: 0x20, tag: tag, exp: bytes.uint32(at: 24))
         header.put(UInt32.max, at: 20)
         let length = Int(UInt32(bytes[5]) << 16 | UInt32(bytes[6]) << 8 | UInt32(bytes[7]))
-        queue.append(try PDU(header: header, data: Data(bytes[48..<(48 + length)])).encoded())
+        deliver(try PDU(header: header, data: Data(bytes[48..<(48 + length)])).encoded())
         stat += 1
     }
 
@@ -826,7 +991,25 @@ actor RecoveryConnection: ConnectableByteTransport {
         event.put(UInt16(2), at: 40)
         let request = try PDU(header: event).encoded()
         stat += 1
-        queue.append(answer + request)
+        deliver(answer + request)
+    }
+
+    /// The status, CHECK CONDITION with `sense` or GOOD without it, and event 2 (drop this
+    /// connection, Time2Wait 2) in one segment.
+    private func respondThenDrop(tag: UInt32, exp: UInt32, sense: [UInt8]?) throws {
+        holdAfterTrigger = true
+        var status = base(opcode: 0x21, tag: tag, exp: exp)
+        status[3] = sense == nil ? 0 : 2
+        backing.note(.status(index, tasks[tag] ?? 0, status[3]))
+        let data = sense.map { Data([0, UInt8($0.count)] + $0) } ?? Data()
+        let answer = try PDU(header: status, data: data).encoded()
+        stat += 1
+        var event = base(opcode: 0x32, tag: UInt32.max, exp: exp)
+        event[36] = 2
+        event.put(UInt16(2), at: 40)
+        let message = try PDU(header: event).encoded()
+        stat += 1
+        deliver(answer + message)
     }
 
     private func checkCondition(_ tag: UInt32, _ exp: UInt32, key: UInt8, asc: UInt8) throws {
@@ -842,7 +1025,7 @@ actor RecoveryConnection: ConnectableByteTransport {
         bytes.put(tag, at: 16)
         bytes.put(stat, at: 24)
         bytes.put(exp, at: 28)
-        bytes.put(exp &+ 1024, at: 32)
+        bytes.put(backing.maximumCommand(expected: exp), at: 32)
         return bytes
     }
 
@@ -852,7 +1035,7 @@ actor RecoveryConnection: ConnectableByteTransport {
         var bytes = base(opcode: 0x25, tag: tag, exp: exp)
         bytes[1] = sent.count < allocation ? 0x83 : 0x81
         bytes.put(allocation - UInt32(sent.count), at: 44)
-        queue.append(try PDU(header: bytes, data: Data(sent)).encoded())
+        deliver(try PDU(header: bytes, data: Data(sent)).encoded())
         stat += 1
     }
 
@@ -862,8 +1045,14 @@ actor RecoveryConnection: ConnectableByteTransport {
         var bytes = base(opcode: opcode, tag: tag, exp: exp)
         bytes[3] = status
         if opcode == 0x21 { backing.note(.status(index, tasks[tag] ?? 0, status)) }
-        queue.append(try PDU(header: bytes, data: data).encoded())
+        deliver(try PDU(header: bytes, data: data).encoded())
         stat += 1
+    }
+
+    /// Queues frames for the initiator, recording them in the wire trace.
+    private func deliver(_ bytes: Data) {
+        tap?.target(bytes)
+        queue.append(bytes)
     }
 }
 

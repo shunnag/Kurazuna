@@ -199,6 +199,39 @@ func underflowCannotCompleteAnExactBlockCommand(_ opcode: UInt8) throws {
             == .complete(SCSIResult(data: Data(), residualCount: 0)))
 }
 
+@Test func oneMiBR2TIsSlicedToTheTargetReceiveSegmentLength() throws {
+    let burst = 1_048_576
+    let segment = 96 * 1024
+    let output = Data((0..<burst).map { UInt8($0 / segment) })
+    var task = try CommandTransfer(
+        command: .write16(lba: 0, blocks: 2048, blockSize: 512), lun: LogicalUnit(0), taskTag: 7,
+        output: output, maximumSegmentLength: segment, maximumBurstLength: burst)
+    let result = try task.accept(
+        response(opcode: 0x31, residual: UInt32(burst)), expectedStatusSequenceNumber: 8)
+    guard case .send(let pdus) = result else {
+        Issue.record("Expected Data-Out for the full R2T")
+        return
+    }
+    try #require(pdus.count == 11)
+    for (index, pdu) in pdus.enumerated() {
+        let offset = index * segment
+        let end = min(offset + segment, burst)
+        #expect(pdu.opcode == 0x05 && pdu.transferTag == 77)
+        #expect(pdu.dataSequenceNumber == UInt32(index) && pdu.bufferOffset == UInt32(offset))
+        #expect(pdu.flags == (end == burst ? 0x80 : 0))
+        #expect(pdu.data == output[offset..<end])
+    }
+}
+
+@Test func r2tCannotExceedTheNegotiatedBurstWithinAWrite() throws {
+    var task = try CommandTransfer(
+        command: .write16(lba: 0, blocks: 2048, blockSize: 512), lun: LogicalUnit(0), taskTag: 7,
+        output: Data(repeating: 1, count: 1_048_576), maximumBurstLength: 524_288)
+    #expect(throws: ProtocolError.malformed("R2T ordering or bounds")) {
+        try task.accept(response(opcode: 0x31, residual: 524_289), expectedStatusSequenceNumber: 8)
+    }
+}
+
 @Test func writeRequiresAcknowledgmentAndRejectsOverlappingR2T() throws {
     var task = try CommandTransfer(
         command: .write16(lba: 0, blocks: 2, blockSize: 512), lun: LogicalUnit(0), taskTag: 7,

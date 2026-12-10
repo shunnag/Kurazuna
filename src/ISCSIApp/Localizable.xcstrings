@@ -2703,46 +2703,46 @@
         }
       }
     },
-    "This disk uses 4K sectors and contains a Mac OS Extended volume. Kurazuna can write to 4K-sector disks only when every volume is APFS or ExFAT. You can connect read-only to view and copy files.": {
+    "This disk uses 4K sectors and contains a Mac OS Extended volume. Kurazuna can write to 4K-sector disks only when every volume other than an EFI system partition is APFS or ExFAT. You can connect read-only to view and copy files.": {
       "extractionState": "manual",
       "localizations": {
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "このディスクは4Kセクタを使用していて、Mac OS拡張ボリュームが含まれています。4Kセクタのディスクに書き込めるのは、すべてのボリュームがAPFSまたはexFATの場合のみです。読み出し専用で接続すると、ファイルを表示したりコピーしたりできます。"
+            "value": "このディスクは4Kセクタを使用していて、Mac OS拡張ボリュームが含まれています。4Kセクタのディスクに書き込めるのは、EFIシステムパーティション以外のすべてのボリュームがAPFSまたはexFATの場合のみです。読み出し専用で接続すると、ファイルを表示したりコピーしたりできます。"
           }
         }
       }
     },
-    "Kurazuna can write to 4K-sector disks only when they use a GUID partition map and every volume is APFS or ExFAT. You can connect read-only to view and copy files.": {
+    "Kurazuna can write to 4K-sector disks only when they use a GUID partition map and every volume other than an EFI system partition is APFS or ExFAT. You can connect read-only to view and copy files.": {
       "extractionState": "manual",
       "localizations": {
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "4Kセクタのディスクに書き込めるのは、GUIDパーティションマップを使用していて、すべてのボリュームがAPFSまたはexFATの場合のみです。読み出し専用で接続すると、ファイルを表示したりコピーしたりできます。"
+            "value": "4Kセクタのディスクに書き込めるのは、GUIDパーティションマップを使用していて、EFIシステムパーティション以外のすべてのボリュームがAPFSまたはexFATの場合のみです。読み出し専用で接続すると、ファイルを表示したりコピーしたりできます。"
           }
         }
       }
     },
-    "This disk uses 4K sectors and contains a Mac OS Extended volume. Kurazuna can write to 4K-sector disks only when every volume is APFS or ExFAT. To view and copy files, choose Connect Read-Only from the Connect menu.": {
+    "This disk uses 4K sectors and contains a Mac OS Extended volume. Kurazuna can write to 4K-sector disks only when every volume other than an EFI system partition is APFS or ExFAT. To view and copy files, choose Connect Read-Only from the Connect menu.": {
       "extractionState": "manual",
       "localizations": {
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "このディスクは4Kセクタを使用していて、Mac OS拡張ボリュームが含まれています。4Kセクタのディスクに書き込めるのは、すべてのボリュームがAPFSまたはexFATの場合のみです。ファイルを表示したりコピーしたりするには、“接続”メニューから“読み出し専用で接続”を選択してください。"
+            "value": "このディスクは4Kセクタを使用していて、Mac OS拡張ボリュームが含まれています。4Kセクタのディスクに書き込めるのは、EFIシステムパーティション以外のすべてのボリュームがAPFSまたはexFATの場合のみです。ファイルを表示したりコピーしたりするには、“接続”メニューから“読み出し専用で接続”を選択してください。"
           }
         }
       }
     },
-    "Kurazuna can write to 4K-sector disks only when they use a GUID partition map and every volume is APFS or ExFAT. To view and copy files, choose Connect Read-Only from the Connect menu.": {
+    "Kurazuna can write to 4K-sector disks only when they use a GUID partition map and every volume other than an EFI system partition is APFS or ExFAT. To view and copy files, choose Connect Read-Only from the Connect menu.": {
       "extractionState": "manual",
       "localizations": {
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "4Kセクタのディスクに書き込めるのは、GUIDパーティションマップを使用していて、すべてのボリュームがAPFSまたはexFATの場合のみです。ファイルを表示したりコピーしたりするには、“接続”メニューから“読み出し専用で接続”を選択してください。"
+            "value": "4Kセクタのディスクに書き込めるのは、GUIDパーティションマップを使用していて、EFIシステムパーティション以外のすべてのボリュームがAPFSまたはexFATの場合のみです。ファイルを表示したりコピーしたりするには、“接続”メニューから“読み出し専用で接続”を選択してください。"
           }
         }
       }

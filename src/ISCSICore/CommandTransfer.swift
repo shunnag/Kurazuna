@@ -32,6 +32,8 @@ public struct CommandTransfer: Sendable {
     private var nextDataSN: UInt32 = 0
     private var nextR2TSN: UInt32 = 0
     private var finished = false
+    /// The largest read buffer reserved ahead of its data (16 MiB, the largest disk call).
+    static let maximumReservation = 16 * 1_048_576
 
     public init(
         command: SCSICommand, lun: LogicalUnit, taskTag: UInt32, output: Data = Data(),
@@ -51,6 +53,23 @@ public struct CommandTransfer: Sendable {
         self.output = output
         self.maximumSegmentLength = maximumSegmentLength
         self.maximumBurstLength = maximumBurstLength
+    }
+
+    /// The Command PDU for a task that sends `immediateLength` bytes of its data with it. The
+    /// first R2T must then ask for the data after those bytes. Until ImmediateData is negotiated
+    /// (S5) the length is always 0 and the PDU is the same as
+    /// `request(commandSequenceNumber:expectedStatusSequenceNumber:)`'s.
+    public mutating func request(
+        commandSequenceNumber: UInt32, expectedStatusSequenceNumber: UInt32, immediateLength: Int
+    ) throws -> PDU {
+        guard immediateLength == 0, sent == 0, !finished else {
+            throw ProtocolError.malformed("immediate data")
+        }
+        let pdu = try request(
+            commandSequenceNumber: commandSequenceNumber,
+            expectedStatusSequenceNumber: expectedStatusSequenceNumber)
+        sent = immediateLength
+        return pdu
     }
 
     public func request(commandSequenceNumber: UInt32, expectedStatusSequenceNumber: UInt32) throws
@@ -122,6 +141,11 @@ public struct CommandTransfer: Sendable {
         guard !hasStatus || (response.flags & 0x80 != 0 && response.header[3] == 0) else {
             throw ProtocolError.malformed("Data-In status")
         }
+        if received.isEmpty {
+            // One allocation for the whole transfer instead of regrowing per Data-In PDU. The
+            // length comes from the caller's command, so the reservation is bounded.
+            received.reserveCapacity(min(Int(command.transferLength), Self.maximumReservation))
+        }
         received.append(response.data)
         nextDataSN &+= 1
         return hasStatus ? try complete(response) : .waiting
@@ -154,7 +178,8 @@ public struct CommandTransfer: Sendable {
             header.put(sequence, at: 36)
             header.put(UInt32(sent), at: 40)
             let start = output.startIndex + sent
-            pdus.append(try PDU(header: header, data: Data(output[start..<(start + count)])))
+            // A slice of `output`, not a copy; the session encodes it into the send buffer.
+            pdus.append(try PDU(header: header, data: output[start..<(start + count)]))
             sent += count
             sequence &+= 1
         }

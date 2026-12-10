@@ -41,7 +41,10 @@ public final class PinnedBrokerTransport: SendAdmissionTransport, Sendable {
     private let transport: TCPTransport
     private let negotiation: BrokerTLSNegotiation
 
-    private init(_ transport: TCPTransport, negotiation: BrokerTLSNegotiation) {
+    /// `open` and `validationOpen` are the only routes outside this module, and both publish an
+    /// instance only after the TLS checks. Internal so that tests can wrap a plain loopback
+    /// connection.
+    init(_ transport: TCPTransport, negotiation: BrokerTLSNegotiation) {
         self.transport = transport
         self.negotiation = negotiation
     }
@@ -186,6 +189,9 @@ public final class PinnedBrokerTransport: SendAdmissionTransport, Sendable {
             maximumLength: maximumLength, waitingForActivity: waitingForActivity)
     }
     public func close() async { await transport.close() }
+    /// Resets the connection (`TCPTransport.reset()`) instead of the graceful close that
+    /// `ByteTransport`'s default `reset()` falls back to.
+    public func reset() async { await transport.reset() }
 }
 
 private final class BrokerPinVerification: @unchecked Sendable {

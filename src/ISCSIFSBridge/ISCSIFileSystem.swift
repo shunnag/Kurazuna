@@ -4,6 +4,7 @@ import Foundation
 import ISCSICore
 import ISCSINetwork
 import ISCSIPlatform
+import OSLog
 import Security
 
 public final class ISCSIFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
@@ -68,7 +69,25 @@ public final class ISCSIFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
         super.init()
     }
 
+    static func supportsOperatingSystem(_ version: OperatingSystemVersion) -> Bool {
+        (version.majorVersion, version.minorVersion) >= (27, 3)
+    }
+
+    private static func requireSupportedOperatingSystem() throws {
+        try requireSupportedOperatingSystem(ProcessInfo.processInfo.operatingSystemVersion)
+    }
+
+    static func requireSupportedOperatingSystem(_ version: OperatingSystemVersion) throws {
+        guard supportsOperatingSystem(version) else {
+            let running = "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
+            Logger(subsystem: "dev.soba.iscsi", category: "FSKitLifecycle").error(
+                "Kurazuna requires macOS 27.3 or later. Running \(running, privacy: .public).")
+            throw POSIXError(.ENOTSUP)
+        }
+    }
+
     public func probeResource(resource: FSResource) async throws -> FSProbeResult {
+        try Self.requireSupportedOperatingSystem()
         let descriptor: ConnectionDescriptor
         do {
             if let resource = resource as? FSGenericURLResource {
@@ -88,6 +107,7 @@ public final class ISCSIFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
 
     public func loadResource(resource: FSResource, options: FSTaskOptions) async throws -> FSVolume
     {
+        try Self.requireSupportedOperatingSystem()
         let readOnly =
             options.taskOptions.contains("--rdonly") || options.taskOptions.contains("-r")
         return try await loadVolume(resource: resource, readOnly: readOnly)

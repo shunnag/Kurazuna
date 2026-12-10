@@ -2,7 +2,7 @@ name: Kurazuna
 options:
   minimumXcodeGenVersion: 2.44.0
   deploymentTarget:
-    macOS: '27.2.1'
+    macOS: '27.3'
   developmentLanguage: en
   knownRegions: [en, ja]
 packages:
@@ -12,16 +12,16 @@ packages:
 settings:
   base:
     SWIFT_VERSION: '6.0'
-    MACOSX_DEPLOYMENT_TARGET: '27.2.1'
+    MACOSX_DEPLOYMENT_TARGET: '27.3'
     # The product supports Apple silicon only, in Debug and Release.
     ARCHS: arm64
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: FQTM2788K5
     ENABLE_HARDENED_RUNTIME: YES
     SWIFT_EMIT_LOC_STRINGS: YES
-    SWIFT_INCLUDE_PATHS: $(SRCROOT)/src/ISCSIPlatformNative
+    SWIFT_INCLUDE_PATHS: $(SRCROOT)/src/ISCSIPlatformNative $(SRCROOT)/src/ISCSICRC32C
     MARKETING_VERSION: '1.0'
-    CURRENT_PROJECT_VERSION: 360
+    CURRENT_PROJECT_VERSION: 380
     ISCSI_BUNDLE_IDENTIFIER_BASE: dev.soba.iscsi.kurazuna
     ISCSI_APP_NAME: Kurazuna
     ISCSI_FS_SHORT_NAME: kurazuna

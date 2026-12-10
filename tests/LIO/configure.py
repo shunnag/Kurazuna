@@ -8,11 +8,13 @@ The CHAP values are public test fixtures, never production credentials, except w
 """
 
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import uuid
 
@@ -25,6 +27,39 @@ from rtslib_fb import (RTSRoot, FabricModule, FileIOStorageObject, LUN,
 
 
 SUPPLIED_SECRET_BYTES = (12, 255)  # The product's minimum; within LIO's password buffer.
+
+# The operations of the private harnesses, which stage storage_fault.py beside this script. The
+# public tree has neither storage_fault nor high_capacity_fixture; its operations need neither.
+FAULT_SETUPS = ("setup-fault-4kn", "setup-fault-512", "setup-payload-4kn", "setup-payload-large-512")
+
+
+def guest_module(name, action):
+    """The module `name`, which only the private harnesses stage beside this script. Without it,
+    `action` stops here with one line naming the module, before anything on disk changes."""
+    try:
+        return importlib.import_module(name)
+    except ModuleNotFoundError as error:
+        if error.name != name:
+            raise
+        sys.exit(f"configure.py: {action} needs the module {name}, which only the private harnesses provide")
+
+
+def unmount_fault_fs(base):
+    """Unmounts the private fault fixture's filesystem with storage_fault. Without that module the
+    same guarded unmount runs here, so that removing the export still completes."""
+    try:
+        storage_fault = importlib.import_module("storage_fault")
+    except ModuleNotFoundError as error:
+        if error.name != "storage_fault":
+            raise
+    else:
+        storage_fault.unmount(base)
+        return
+    mountpoint = base / "fault-fs"
+    source = subprocess.check_output(["findmnt", "-n", "-M", mountpoint, "-o", "SOURCE"], text=True).strip()
+    assert source == "kurazuna-storage-fault", "fault-fs is not the fault fixture's filesystem"
+    subprocess.run(["umount", "--", mountpoint], check=True)
+    mountpoint.rmdir()
 
 
 def supplied_secrets(stream, keys):
@@ -169,6 +204,11 @@ def main():
     assert os.geteuid() == 0
     assert re.fullmatch(r"iscsi-fskit-lio-[0-9a-f]{12}", name)
     assert str(uuid.UUID(nonce)) == nonce
+    # Checked before anything on disk changes, so that a refused operation leaves nothing behind.
+    if action in FAULT_SETUPS:
+        storage_fault = guest_module("storage_fault", action)
+    elif action == "setup-high-4kn":
+        high_capacity_fixture = guest_module("high_capacity_fixture", action)
     base = Path("/var/tmp") / name
     staging = Path("/tmp") / name
     assert staging.is_dir() and not staging.is_symlink()
@@ -200,11 +240,9 @@ def main():
     autorestore = Path("/etc/rtslib-fb-target/saveconfig.json")
     swapped = base / (nonce + "-swapped.img")
     if action in setups:
-        fault = options.pop() if action in ("setup-fault-4kn", "setup-fault-512", "setup-payload-4kn",
-                                            "setup-payload-large-512") else None
+        fault = options.pop() if action in FAULT_SETUPS else None
         mounted_fault = False
         if fault is not None:
-            import storage_fault
             mounted_fault = fault in storage_fault.MOUNTED_OPERATIONS
         digest, chap, block_size, expected_hash = options
         assert digest in ("CRC32C", "None") and chap in ("yes", "no", "mutual", "mutual-stdin")
@@ -227,7 +265,6 @@ def main():
             assert reservations.resolve(strict=True) == reservations and reservations.is_dir()
             assert reservations.stat().st_uid == 0 and not reservations.stat().st_mode & 0o022
         if action == "setup-high-4kn":
-            import high_capacity_fixture
             assert block_size == "4096" and expected_hash == "high-4kn-v1"
             high_capacity_fixture.create(image, nonce)
         elif action == "setup-sparse":
@@ -441,8 +478,7 @@ def main():
                 print("PASS: disposable LIO exports removed; diagnostic images and ownership state retained")
                 return
             if (base / "fault-fs").is_mount():
-                import storage_fault
-                storage_fault.unmount(base)
+                unmount_fault_fs(base)
             image.unlink(missing_ok=True)
             swapped.unlink(missing_ok=True)
             export_state.unlink(missing_ok=True)

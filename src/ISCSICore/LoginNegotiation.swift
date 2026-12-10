@@ -2,6 +2,7 @@ import Foundation
 
 /// Text-key negotiation independent of PDU framing and CHAP. No target key is silently echoed.
 struct LoginNegotiation: Sendable {
+    private static let offeredMaxBurstLength = 1_048_576  // One maximum-size SCSI WRITE.
     let normal: Bool
     let receiveLength: Int
     private var seen: Set<String> = []
@@ -16,7 +17,8 @@ struct LoginNegotiation: Sendable {
         guard normal else { return connection }
         return connection + [
             .init("MaxConnections", "1"), .init("InitialR2T", "Yes"),
-            .init("ImmediateData", "No"), .init("MaxBurstLength", "262144"),
+            .init("ImmediateData", "No"),
+            .init("MaxBurstLength", String(Self.offeredMaxBurstLength)),
             .init("FirstBurstLength", "65536"), .init("MaxOutstandingR2T", "1"),
             .init("DataPDUInOrder", "Yes"), .init("DataSequenceInOrder", "Yes"),
             .init("ErrorRecoveryLevel", "0"), .init("DefaultTime2Wait", "2"),
@@ -184,7 +186,8 @@ struct LoginNegotiation: Sendable {
         case "MaxRecvDataSegmentLength":
             parameters.targetReceiveSegmentLength = try Self.numeric(entry, range: 512...0xFF_FFFF)
         case "MaxBurstLength":
-            parameters.maximumBurstLength = try Self.numeric(entry, range: 512...262_144)
+            parameters.maximumBurstLength = try Self.numeric(
+                entry, range: 512...Self.offeredMaxBurstLength)
         case "FirstBurstLength": firstBurstLength = try Self.numeric(entry, range: 512...65_536)
         case "MaxConnections", "MaxOutstandingR2T":
             guard try Self.numeric(entry, range: 1...65_535) == 1 else {

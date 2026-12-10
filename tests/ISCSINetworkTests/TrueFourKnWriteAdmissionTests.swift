@@ -135,7 +135,7 @@ private struct ReachedAttach: Error {
 /// The extension reads the logical unit over iSCSI before accepting the write offer; the app
 /// reads the same bytes from the image file and asks the volume the extension published
 /// whether it guards it. Both reach the same decision.
-@Test(arguments: AdmissionCase.allCases)
+@Test(.goldenTrace, arguments: AdmissionCase.allCases)
 private func theExtensionAndTheAppAdmitTheSameTrueFourKnMedia(_ fixture: AdmissionCase)
     async throws
 {
@@ -230,7 +230,7 @@ private func theExtensionAndTheAppAdmitTheSameTrueFourKnMedia(_ fixture: Admissi
 
 /// A read pass that a reconnection interrupts is classified again in the new epoch; the guard
 /// starts from that epoch.
-@Test func theAdmissionEpochIsTheEpochOfTheBytesItClassified() async throws {
+@Test(.goldenTrace) func theAdmissionEpochIsTheEpochOfTheBytesItClassified() async throws {
     let (backing, target) = try await fourKnTarget(AdmissionCase.apfs.media)
     let (descriptor, route) = try fourKnDescriptor()
     let initial = await target.disk.connectionEpoch()
@@ -267,7 +267,7 @@ private func dropWhileReading(_ backing: RecoveryBacking, _ target: RecoveryFixt
 
 /// A write checked before a reconnection is never sent in the new epoch unchecked: another
 /// initiator formatted the APFS volume as Mac OS Extended while this one was disconnected.
-@Test(arguments: [false, true])
+@Test(.goldenTrace, arguments: [false, true])
 private func aWriteCheckedBeforeAReconnectionIsSentOnlyAfterTheNewEpochIsVerified(
     _ changedMeanwhile: Bool
 ) async throws {
@@ -314,7 +314,7 @@ private func aWriteCheckedBeforeAReconnectionIsSentOnlyAfterTheNewEpochIsVerifie
 
 /// A pinned WRITE or flush fails before it is sent in a later epoch, without an incident: the
 /// disk stays usable, and the same mutation in the current epoch goes out once.
-@Test func aPinnedMutationIsNeverSentInALaterEpoch() async throws {
+@Test(.goldenTrace) func aPinnedMutationIsNeverSentInALaterEpoch() async throws {
     let (backing, target) = try await fourKnTarget(Data(count: 128 * 4096))
     let epoch = await target.disk.connectionEpoch()
     let reading = try await dropWhileReading(backing, target)
@@ -345,7 +345,7 @@ private func aWriteCheckedBeforeAReconnectionIsSentOnlyAfterTheNewEpochIsVerifie
 /// and its drain receipt then complete normally, so no Force Eject is needed. The ESTALE'd
 /// command never reached a session: it added no synchronization coverage, set no write as
 /// sent, and created no incident.
-@Test func aWriteResentInAVerifiedEpochStillCompletesTheImageNormally() async throws {
+@Test(.goldenTrace) func aWriteResentInAVerifiedEpochStillCompletesTheImageNormally() async throws {
     let (backing, target) = try await fourKnTarget(AdmissionCase.apfs.media)
     let (descriptor, route) = try fourKnDescriptor()
     let events = OfferEvents()
@@ -405,7 +405,8 @@ private func reportedState(_ volume: LUNImageVolume) async throws -> DiskConnect
 /// The production volume: a refused write (an HFS+ header over the APFS volume, as erasing it
 /// to Mac OS Extended would write) is reported to the app as an interrupted connection, while
 /// the session stays connected, opens and reads still succeed, and nothing reaches the target.
-@Test func aRefusedWriteIsReportedAsInterruptedWhileTheSessionStaysConnected() async throws {
+@Test(.goldenTrace)
+func aRefusedWriteIsReportedAsInterruptedWhileTheSessionStaysConnected() async throws {
     let (backing, target) = try await fourKnTarget(AdmissionCase.apfs.media)
     let (volume, events) = try await openGuardedVolume(target)
     #expect(try await reportedState(volume) == .connected)
@@ -464,7 +465,8 @@ private func openGuardedVolume(_ target: RecoveryFixture) async throws
 /// is withdrawn (ESTALE), the new epoch is verified, and the whole write is sent again. The
 /// redo leaves the coverage clean, the evidence certain and the medium correct, and the image
 /// still completes normally.
-@Test func aSessionLostBetweenTheWRITEsOfOnePinnedWriteIsRedoneCleanly() async throws {
+@Test(.goldenTrace)
+func aSessionLostBetweenTheWRITEsOfOnePinnedWriteIsRedoneCleanly() async throws {
     let (backing, target) = try await fourKnTarget(
         AdmissionCase.apfs.media, maximumTransferBlocks: 2)
     let (volume, events) = try await openGuardedVolume(target)
@@ -496,7 +498,8 @@ private func openGuardedVolume(_ target: RecoveryFixture) async throws
 /// A reset reported on the pinned WRITE itself (29h) begins an epoch without a new login. The
 /// WRITE wasn't executed; it is withdrawn, the guarded areas are read in the new epoch, and only
 /// then is the data written.
-@Test func aResetReportedOnAPinnedWriteIsReverifiedBeforeTheWriteIsSentAgain() async throws {
+@Test(.goldenTrace)
+func aResetReportedOnAPinnedWriteIsReverifiedBeforeTheWriteIsSentAgain() async throws {
     let (backing, target) = try await fourKnTarget(AdmissionCase.apfs.media)
     let (volume, events) = try await openGuardedVolume(target)
     let epoch = await target.disk.connectionEpoch()
@@ -524,7 +527,7 @@ private func openGuardedVolume(_ target: RecoveryFixture) async throws
 /// sent, the guard reads both map areas and the APFS volume's first block in the new epoch,
 /// and only then is the same WRITE sent again, followed by the redo of the whole callback and
 /// its flush. A newer write to the same block is what remains, and the image completes normally.
-@Test func aLostWriteOfAGuardedImageIsSentAgainOnlyAfterTheBarrierAndTheGuardsReads()
+@Test(.goldenTrace) func aLostWriteOfAGuardedImageIsSentAgainOnlyAfterTheBarrierAndTheGuardsReads()
     async throws
 {
     let (backing, target) = try await fourKnTarget(AdmissionCase.apfs.media)
@@ -574,7 +577,8 @@ private func openGuardedVolume(_ target: RecoveryFixture) async throws
 /// one was disconnected: the barrier answers, the guard's reads in the new epoch find the
 /// change and latch, and the WRITE is never sent again. The disk stops, since part of the
 /// callback was sent, and the image's normal completion is withheld.
-@Test func aLostWriteOfAGuardedImageIsNotSentAgainWhenTheLayoutChangedMeanwhile() async throws {
+@Test(.goldenTrace)
+func aLostWriteOfAGuardedImageIsNotSentAgainWhenTheLayoutChangedMeanwhile() async throws {
     let (backing, target) = try await fourKnTarget(AdmissionCase.apfs.media)
     let (volume, events) = try await openGuardedVolume(target)
     let pattern = Data(repeating: 0x5A, count: 4096)
@@ -603,7 +607,7 @@ private func openGuardedVolume(_ target: RecoveryFixture) async throws
 /// The new session sends the ordering barrier first; after its GOOD the pinned flush fails with
 /// ESTALE before it is sent, the guard reads its areas in the new epoch, and only then are the
 /// flush and the redo of the whole callback (its WRITE and its flush) sent, all in one epoch.
-@Test func aLostFlushOfAGuardedImageIsSentAgainOnlyAfterTheBarrierAndTheGuardsReads()
+@Test(.goldenTrace) func aLostFlushOfAGuardedImageIsSentAgainOnlyAfterTheBarrierAndTheGuardsReads()
     async throws
 {
     let (backing, target) = try await fourKnTarget(AdmissionCase.apfs.media)
@@ -637,7 +641,7 @@ private func openGuardedVolume(_ target: RecoveryFixture) async throws
 /// second of which loses its answer with the connection. After the barrier, that WRITE fails
 /// with ESTALE before it is sent, the guard reads its areas, and the whole write is sent again
 /// and flushed, then redone once more within the new epoch. Nothing is left uncertain.
-@Test func aLostLaterWRITEOfASplitPinnedWriteIsRedoneAfterTheBarrier() async throws {
+@Test(.goldenTrace) func aLostLaterWRITEOfASplitPinnedWriteIsRedoneAfterTheBarrier() async throws {
     let (backing, target) = try await fourKnTarget(
         AdmissionCase.apfs.media, maximumTransferBlocks: 2)
     let (volume, events) = try await openGuardedVolume(target)
@@ -678,7 +682,8 @@ private func openGuardedVolume(_ target: RecoveryFixture) async throws
 /// usual backoff; only the session it opens sends the barrier, and only after its GOOD does the
 /// guard read in the new epoch, which begins once, and the pinned WRITE go out again. A newer
 /// write to the same block is what remains.
-@Test func aLostWriteOfAGuardedImageIsOrderedAfterALoginTheTargetClosed() async throws {
+@Test(.goldenTrace)
+func aLostWriteOfAGuardedImageIsOrderedAfterALoginTheTargetClosed() async throws {
     let (backing, target) = try await fourKnTarget(AdmissionCase.apfs.media)
     let (volume, events) = try await openGuardedVolume(target)
     let epoch = await target.disk.connectionEpoch()

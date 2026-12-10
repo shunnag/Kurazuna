@@ -47,6 +47,12 @@ public struct DiscoveredTarget: Sendable, Equatable, Identifiable {
 /// A protocol/transport failure closes the session. Uncertain writes are never replayed.
 public actor ISCSISession {
     static let maximumDiscoveryTargets = 1024
+    /// The largest receive in the full-feature phase, the transport's bound. Login reads only
+    /// up to the end of each frame: bytes after the final, undigested Login Response belong to
+    /// the full-feature decoder.
+    static let receiveLength = 1_048_576
+    /// The most Data-Out payload one send unit carries, unless one frame alone is longer.
+    static let sendUnitLength = 262_144
 
     public enum State: Sendable, Equatable {
         case disconnected, loggingIn, ready, closing, failed, closed
@@ -73,7 +79,19 @@ public actor ISCSISession {
     private var parameters: SessionParameters?
     private var decoder: PDUDecoder
     private var pending: [PDU] = []
-    private var inFlight = false
+    /// The SCSI tasks admitted to this session, keyed by initiator task tag. A record holds the
+    /// session's slot from its admission until its call has finished; PDUs reach it only while
+    /// its phase is routable.
+    private var tasks = SessionTaskTable()
+    /// S3a admits one task at a time, whatever `configuration.concurrency` says.
+    // TODO(S3b): admit up to `configuration.concurrency`.
+    private static let admissionLimit = IOConcurrency.serial
+    /// A login, discovery, logout or graceful close. It excludes every SCSI task and is
+    /// excluded by any (A3).
+    private enum ControlExchange { case login, discovery, logout, gracefulClose }
+    private var control: ControlExchange?
+    /// Any exchange or task holds the session: what a single in-flight flag recorded before.
+    private var exchangeInProgress: Bool { control != nil || !tasks.isEmpty }
     /// While recovery has a mutation unanswered, this login's responses are awaited without the
     /// transport's operation timeout: the login's own deadline, the recovery window, bounds them.
     private var loginAwaitsWindow = false
@@ -83,38 +101,90 @@ public actor ISCSISession {
     private var nextTag: UInt32 = 2
     private let clock: SessionClock
     private let commandTimeout: Duration
+    /// The bound of a SCSI task's wait before its stamping turn (the command window, the send
+    /// permit, a pending Text negotiation) when its caller gives no timeout of its own (I18).
+    /// Invariant: it equals `commandTimeout` (30 s in the product). It is kept apart because it
+    /// bounds a different interval, and it is never longer than `commandTimeout`, so the command
+    /// deadline a stamping turn starts is never earlier than the bound it replaces.
+    private let preIssueTimeout: Duration
     private let heartbeatInterval: Duration
     private let heartbeatTimeout: Duration
-    private let responses = ResponseMailbox()
+    /// The control exchange's responses (discovery, logout) reach its reader one at a time: the
+    /// receiver waits until the reader takes each one, at most one is undelivered, and the first
+    /// failure ends every read and hand-over for good. A control exchange excludes every SCSI
+    /// task (A3), so this wait is never for a SCSI task's consumer (I14). A SCSI task's PDUs go to
+    /// its own slot in `tasks` instead (`applyToTask`).
+    private var controlResponse: (pdu: PDU, receiver: CheckedContinuation<Void, any Error>)?
+    private var controlReader: CheckedContinuation<PDU, any Error>?
+    private var controlFailure: (any Error)?
+    /// Set once the session stops routing to its SCSI tasks: the first reason given. A task's
+    /// own status already in its slot is taken before this is met, and before `failureReason`
+    /// (A6, `takeOwnStatus`); an R2T or a protocol error in the slot is not.
+    private var taskFailure: (any Error)?
+    /// Replies to the target's NOP-Ins waiting for the send permit, in arrival order (§10.2 (ii),
+    /// A7). `controlSender` sends them, so the receiver never waits for the permit a SCSI task
+    /// may hold between its send units (I14). Invariant: at most `controlOutboxLimit` wait.
+    private var controlOutbox: [PDU] = []
+    /// The task sending `controlOutbox`; it clears this when it ends. Only a close that discards
+    /// nothing cancels it (`stopReceiving`): a failure leaves a pending reply send to the
+    /// transport reset, which ends it. A cancellation would not reach that send anyway
+    /// (`shielded`).
+    private var controlSender: Task<Void, Never>?
+    static let controlOutboxLimit = 128
     private let sendGate = AsyncGate()
     private var receiverTask: Task<Void, Never>?
     private var maintenanceTask: Task<Void, Never>?
-    private var activeTag: UInt32?
+    /// The task tag of the control exchange (discovery, logout) awaiting responses.
+    private var controlTag: UInt32?
     private var lastActivity: ContinuousClock.Instant
-    private var windowWaiter: CheckedContinuation<Void, any Error>?
+    /// A caller waiting its turn, with the task tag of the request it waits to send.
+    private struct TagWaiter {
+        let tag: UInt32
+        let continuation: CheckedContinuation<Void, any Error>
+    }
+    /// Callers waiting for the command window to open, in arrival order (I4).
+    // TODO(S3b, A4): the window check moves into the stamping turn under the send permit.
+    private var windowWaiters = WaiterQueue<TagWaiter>()
     private var heartbeatWaiter: CheckedContinuation<Void, any Error>?
     private var heartbeat: (tag: UInt32, data: Data, acknowledged: Bool)?
     private var failureReason: (any Error)?
-    private var writeLength: Int?
-    private var writeRequiresExactTransfer = false
-    private var writeSubmitted = 0
-    private var sendingWriteData = false
-    private var writeBurstComplete = false
-    // Set at transport admission. An ended session retains this evidence for recovery,
+    // Inserted at transport admission. An ended session retains this evidence for recovery,
     // including when its termination observer runs before the command caller resumes.
-    private(set) var hasUnconfirmedMutation = false
-    /// A WRITE or SYNCHRONIZE CACHE was admitted to the transport and no status for it has
-    /// arrived, whatever the block size. Set and kept like `hasUnconfirmedMutation`: the
-    /// target may still apply it after this session ends (REC028).
-    private(set) var hasUnansweredMutation = false
+    private var unconfirmedMutations: Set<UInt32> = []
+    /// The tags of WRITE and SYNCHRONIZE CACHE commands admitted to the transport whose status
+    /// has not arrived, whatever the block size. Kept like `unconfirmedMutations`: the target
+    /// may still apply them after this session ends. A tag leaves when its own command
+    /// takes its status (I5, `takeOwnStatus`); at one task at a time this is the flag it
+    /// replaces.
+    // TODO(S3a (i)): remove a tag in the route() turn that validates its own status, and
+    // never in `executeCommand`'s catch; `hasUnansweredMutation` then reads the set alone.
+    private var unansweredMutations: Set<UInt32> = []
+    /// Read by recovery once the session has ended (and, for the native route, when it fails).
+    /// A tag whose task still holds its own status in its slot, as route() validated it, counts
+    /// as answered (§10.2 (xi)): the target answered it, and recovery must not need the call's
+    /// own turn to learn that, since that call may still be in a send the failure is ending. A
+    /// call that ends without taking that status (its caller cancelled, its deadline expired, or
+    /// the session closed before it failed) releases the slot (`finish`), and its tag counts
+    /// again, as before.
+    var hasUnconfirmedMutation: Bool { unconfirmedMutations.contains { !tasks.holdsOwnStatus($0) } }
+    var hasUnansweredMutation: Bool { unansweredMutations.contains { !tasks.holdsOwnStatus($0) } }
     private var deadlines: [UUID: ContinuousClock.Instant] = [:]
+    /// The deadline of each SCSI task called without a timeout of its own, by task tag, until
+    /// its stamping turn restarts it as the command deadline (I18, `startCommandDeadline`).
+    private var deadlinesRestartedAtStamp: [UInt32: UUID] = [:]
+    /// The deadline of each SCSI task's exchange in `deadlines`, by task tag, for as long as the
+    /// exchange runs: the only deadline that still wins over the task's own routed status
+    /// (`checkOwnStatus`, §10.2 (xi)).
+    private var taskDeadlines: [UInt32: UUID] = [:]
     private var logoutPhase = LogoutPhase.inactive
     private var logoutSent = false
     private var terminalLogoutSignal: OwnedIOGate.Drain?
     private var closingTask: Task<Bool, Never>?
     private struct TargetLogout {
         let tag: UInt32
-        let retiredTag: UInt32?
+        /// The tags whose PDUs were routed when the target asked to log out: their late
+        /// responses are acknowledged and dropped.
+        let retiredTags: Set<UInt32>
         let heartbeat: (tag: UInt32, data: Data)?
         var deadline: ContinuousClock.Instant
         let overallDeadline: ContinuousClock.Instant
@@ -139,24 +209,53 @@ public actor ISCSISession {
     private let negotiationResponses = ResponseMailbox()
     private var negotiationTask: Task<Void, Never>?
     private var negotiationWatchdog: Task<Void, Never>?
-    private var negotiationWaiters: [CheckedContinuation<Void, any Error>] = []
+    private var negotiationWaiters: [TagWaiter] = []
     private var retiredNegotiationTag: UInt32?
     private var retiredNegotiationHeader: [UInt8]?
     private var discoveryTextPending = false
     private var terminationHandler: (@Sendable (any Error) -> Void)?
+    /// Internal for tests (§10.2 (x)): awaited before the session acts on a SCSI task's
+    /// cancelled caller (`callerCancelled`), so a test can let the task's own reader end first,
+    /// as the scheduler sometimes does. Nil in the product.
+    private var cancellationNoticeDelay: (@Sendable () async -> Void)?
     private var targetRequestedTime2Wait: Duration?
 
     /// Internal observation for deterministic transport-backpressure tests; never takes a permit.
     var queuedSendCount: Int { get async { await sendGate.waitingCount } }
+    /// Internal observation for tests: callers waiting for the command window to open.
+    var commandWindowWaitingCount: Int { windowWaiters.count }
+    /// Internal observation for tests: callers waiting for a Text negotiation to finish.
+    var negotiationWaitingCount: Int { negotiationWaiters.count }
+    /// Internal observation for tests: SCSI tasks whose PDUs are routed to them now.
+    var routableTaskCount: Int { tasks.routableTags.count }
+    /// Internal observation for tests: exchanges whose deadline is still armed. `withDeadline`
+    /// disarms its own in the turn it cancels the exchange's remaining work.
+    var armedDeadlineCount: Int { deadlines.count }
     var textNegotiationInProgress: Bool { negotiation != nil }
     /// Observe acknowledgement before releasing a deliberately delayed send callback.
     var expectedStatusSequenceNumber: UInt32? { parameters?.expectedStatusSequenceNumber }
     /// The first failure that ended this session. A deliberate close records none.
     var terminationReason: (any Error)? { failureReason }
+    /// The session was closed before it failed: by `close()` while it was ready or retiring at
+    /// the target's request (an ejection, the end of a graceful close), or by `logout()`. Only
+    /// such a close ends a SCSI task's call in place of the task's own routed status (§10.2
+    /// (xi)); a close of a session that had already failed, such as recovery's
+    /// `closeGracefully()` of the session it replaces, does not. Invariants: only `close()` and
+    /// `logout()` set `.closed`, `close()` before its first suspension, so this reads the
+    /// session as it was when `close()` was called; every other end of the session, a peer's
+    /// end of stream included, goes through `recordFailure` first; `recordFailure` records
+    /// nothing once the state is `.closed`, and nothing clears `failureReason`, so this is
+    /// decided when the session is closed and never changes afterwards.
+    private var closedBeforeFailing: Bool { state == .closed && failureReason == nil }
     /// The minimum wait before a new login: the target's Time2Wait from a drop-connection
     /// event, otherwise the negotiated DefaultTime2Wait.
     var reconnectionDelay: Duration {
         targetRequestedTime2Wait ?? .seconds(parameters?.defaultTime2Wait ?? 2)
+    }
+
+    /// Internal for tests: see `cancellationNoticeDelay`.
+    func delayCancellationNotices(_ delay: @escaping @Sendable () async -> Void) {
+        cancellationNoticeDelay = delay
     }
 
     /// Called once, with the recorded reason, when this session fails. It is called at once
@@ -196,6 +295,7 @@ public actor ISCSISession {
         self.configuration = configuration
         self.decoder = try PDUDecoder(maximumDataLength: 8192)
         self.commandTimeout = commandTimeout
+        self.preIssueTimeout = commandTimeout
         self.heartbeatInterval = heartbeatInterval
         self.heartbeatTimeout = heartbeatTimeout
         self.clock = clock
@@ -205,6 +305,7 @@ public actor ISCSISession {
     deinit {
         receiverTask?.cancel()
         maintenanceTask?.cancel()
+        controlSender?.cancel()
         targetLogoutTask?.cancel()
         targetLogoutWatchdog?.cancel()
         negotiationTask?.cancel()
@@ -221,8 +322,8 @@ public actor ISCSISession {
         guard timeout > .zero, timeout <= .seconds(300) else {
             throw ProtocolError.malformed("login timeout")
         }
-        guard state == .disconnected, !inFlight else { throw ProtocolError.invalidState }
-        inFlight = true
+        guard state == .disconnected, !exchangeInProgress else { throw ProtocolError.invalidState }
+        control = .login
         state = .loggingIn
         let exchange = LoginExchangeRecord.current
         // The target may hold a reinstating login's final response until the old session's
@@ -230,7 +331,7 @@ public actor ISCSISession {
         loginAwaitsWindow = exchange != nil
         loginExchange = exchange
         defer {
-            inFlight = false
+            control = nil
             loginAwaitsWindow = false
             loginExchange = nil
             exchange?.noteLoginEnded()
@@ -283,7 +384,9 @@ public actor ISCSISession {
     public func execute(
         _ command: SCSICommand, lun: LogicalUnit, output: Data = Data()
     ) async throws -> SCSIResult {
-        try await executeCommand(command, lun: lun, output: output, inspection: nil)
+        try await reportingWithdrawalAsItsReason {
+            try await executeCommand(command, lun: lun, output: output, inspection: nil)
+        }
     }
 
     public var storageContinuity: SCSIStorageContinuity? {
@@ -302,7 +405,7 @@ public actor ISCSISession {
 
     func beginStorageInspection(lun: LogicalUnit) throws -> StorageInspectionTicket {
         guard state == .ready, let initial = storageContinuity, initial.countersComplete,
-            !inFlight, storageInspection == nil, closingTask == nil,
+            !exchangeInProgress, storageInspection == nil, closingTask == nil,
             targetLogoutTask == nil, logoutPhase == .inactive, negotiation == nil
         else { throw ProtocolError.busy }
         let ticket = StorageInspectionTicket(id: UUID(), lun: lun, initial: initial)
@@ -319,7 +422,7 @@ public actor ISCSISession {
         defer { storageInspection = nil }
         if let expected {
             guard !Task.isCancelled, let current = storageContinuity, current == expected,
-                current.continues(ticket.initial), !inFlight, closingTask == nil,
+                current.continues(ticket.initial), !exchangeInProgress, closingTask == nil,
                 targetLogoutTask == nil, logoutPhase == .inactive
             else { return false }
         }
@@ -332,8 +435,9 @@ public actor ISCSISession {
         guard command.direction != .write,
             [UInt8(0x12), 0x9E, 0x25, 0x5E].contains(command.cdb[0])
         else { throw ProtocolError.invalidState }
-        return try await executeCommand(
-            command, lun: ticket.lun, output: Data(), inspection: ticket)
+        return try await reportingWithdrawalAsItsReason {
+            try await executeCommand(command, lun: ticket.lun, output: Data(), inspection: ticket)
+        }
     }
 
     func beginMountReservation(lun: LogicalUnit) throws -> StorageInspectionTicket {
@@ -349,8 +453,9 @@ public actor ISCSISession {
             mountReservation == ticket, let current = storageContinuity,
             current.continues(ticket.initial)
         else { throw ProtocolError.invalidState }
-        let result = try await executeCommand(
-            command, lun: ticket.lun, output: output, inspection: ticket)
+        let result = try await reportingWithdrawalAsItsReason {
+            try await executeCommand(command, lun: ticket.lun, output: output, inspection: ticket)
+        }
         guard let final = storageContinuity, final.continues(ticket.initial) else {
             throw ProtocolError.invalidState
         }
@@ -358,7 +463,7 @@ public actor ISCSISession {
     }
 
     func ownUnexposedReservation(_ ticket: StorageInspectionTicket) throws {
-        guard ownedReservation == nil, storageInspection == ticket, !inFlight,
+        guard ownedReservation == nil, storageInspection == ticket, !exchangeInProgress,
             let current = storageContinuity, current.continues(ticket.initial),
             !current.hasAdmittedDataAccess, !Task.isCancelled
         else { throw ProtocolError.invalidState }
@@ -367,7 +472,7 @@ public actor ISCSISession {
 
     func validateUnexposedReservation(_ ticket: StorageInspectionTicket) throws {
         guard reservedDisk == nil, ownedReservation == ticket.id,
-            storageInspection == ticket, !inFlight,
+            storageInspection == ticket, !exchangeInProgress,
             let current = storageContinuity, current.continues(ticket.initial),
             !current.hasAdmittedDataAccess, !Task.isCancelled,
             closingTask == nil, targetLogoutTask == nil, logoutPhase == .inactive
@@ -393,7 +498,7 @@ public actor ISCSISession {
         _ access: ReservedDiskAccess, generation: UInt64, recovery: UUID?, idle: Bool
     ) throws {
         guard reservedDisk === access, ownedReservation == access.inspection.id,
-            storageInspection == access.inspection, !idle || !inFlight,
+            storageInspection == access.inspection, !idle || !exchangeInProgress,
             let current = storageContinuity, current.continues(access.inspection.initial),
             current.instanceID == access.origin.binding.sessionID,
             closingTask == nil, targetLogoutTask == nil, logoutPhase == .inactive
@@ -426,8 +531,19 @@ public actor ISCSISession {
             try self.validateReservedDisk(access, generation: generation, recovery: recovery)
             self.reservedCommand = (access, generation, recovery)
         }
-        let result = try await executeCommand(
-            command, lun: access.inspection.lun, output: output, inspection: access.inspection)
+        let result: SCSIResult
+        do {
+            result = try await executeCommand(
+                command, lun: access.inspection.lun, output: output,
+                inspection: access.inspection)
+        } catch let withdrawn as NotIssued {
+            // The reserved path keeps what a cancelled command did before §10.2 (vi): the session
+            // fails with the cancellation, and the command's fence stays unresolved. A write
+            // callback that sent earlier chunks through this path is then never resumed
+            // silently; this path tracks no `WriteProgress` that could latch it instead.
+            await failOperation(withdrawn.reason)
+            throw withdrawn.reason
+        }
         // GOOD cached WRITE is terminal but can still destage after administrative revocation.
         // One shared dirty fence covers all such writes until an actual strict GOOD barrier.
         if command.direction == .write, dirtyWriteFence == nil {
@@ -440,7 +556,13 @@ public actor ISCSISession {
             dirtyWriteFence?.complete()
             dirtyWriteFence = nil
         }
-        // Successful sends plus validated GOOD establish the individual command completion.
+        // A GOOD status route() validated establishes the individual command completion, not the
+        // sends' own completions: since §10.2 (xi) `executeCommand` returns such a GOOD even when
+        // this command's own send (its Command PDU, or its final Data-Out) then ended with an
+        // error because the session failed or stopped routing. For a WRITE, route() accepts GOOD
+        // only once all the Data-Out it accounts for (the transfer length less a reported
+        // residual, which block commands do not allow) was admitted to the transport ("premature
+        // write status").
         // Unknown/non-GOOD command pins remain independently retained, even after a flush.
         completed = true
         do {
@@ -547,15 +669,36 @@ public actor ISCSISession {
         async throws -> SCSIResult
     {
         try validateUnexposedReservation(ticket)
-        return try await executeCommand(
-            control.command, lun: ticket.lun, output: control.parameters, inspection: ticket)
+        return try await reportingWithdrawalAsItsReason {
+            try await executeCommand(
+                control.command, lun: ticket.lun, output: control.parameters, inspection: ticket)
+        }
+    }
+
+    /// Fails this session with `CancellationError`, as a cancelled caller did before §10.2 (vi):
+    /// recovery takes it as a lost connection. For a caller whose withdrawn command leaves the
+    /// session unfit for further commands: a revalidation that couldn't finish
+    /// (`RecoveringSession.revalidate`).
+    func failWithCancellation() async {
+        guard state == .ready else { return }
+        await failOperation(CancellationError())
+    }
+
+    /// For callers that know nothing of `NotIssued`: a command withdrawn before its stamping
+    /// turn ends with its reason, `CancellationError`, as a cancelled command always did. Only
+    /// the session's survival is new (§10.2 (vi)).
+    private func reportingWithdrawalAsItsReason<Value: Sendable>(
+        _ body: () async throws -> Value
+    ) async throws -> Value {
+        do { return try await body() } catch let withdrawn as NotIssued { throw withdrawn.reason }
     }
 
     func executeCommand(
         _ command: SCSICommand, lun: LogicalUnit, output: Data,
         inspection: StorageInspectionTicket?,
         validateBeforeSend: (@Sendable () throws -> Void)? = nil,
-        attribute: CommandTransfer.TaskAttribute = .simple, timeout: Duration? = nil
+        attribute: CommandTransfer.TaskAttribute = .simple, timeout: Duration? = nil,
+        context: IssueContext? = nil
     ) async throws -> SCSIResult {
         guard state == .ready, configuration.targetName != nil else {
             throw state == .closing ? ProtocolError.targetEvent(1) : ProtocolError.invalidState
@@ -574,9 +717,20 @@ public actor ISCSISession {
                 throw ProtocolError.invalidState
             }
         }
-        guard !inFlight else { throw ProtocolError.busy }
-        inFlight = true
-        defer { inFlight = false }
+        // Slot admission (A2): the record is inserted in this turn, so a caller in a later turn
+        // finds the slot taken. At one task at a time a grant needs an empty table.
+        // TODO(S3b, A2): a class or limit conflict waits, FIFO, instead of failing `busy`.
+        let taskClass = TaskClass.classify(
+            command: command, attribute: attribute, context: context, inspection: inspection)
+        guard control == nil,
+            tasks.admission(
+                for: taskClass, blocks: SessionTaskRecord.blocks(of: command),
+                limit: Self.admissionLimit) == .grant
+        else { throw ProtocolError.busy }
+        let tag = allocateTag()
+        tasks.insert(
+            SessionTaskRecord(tag: tag, command: command, taskClass: taskClass, context: context))
+        defer { tasks.remove(tag) }
         if storageAdmittedCommands == .max {
             storageCountersComplete = false
         } else {
@@ -594,19 +748,36 @@ public actor ISCSISession {
             command.cdb[0] == 0x5F && inspection?.id == ownedReservation
             && ownedReservation != nil
         if !metadata && !ownedControl { storageDataAccessed = true }
+        // I18 (§10.2 (v)). Invariant: without an explicit `timeout`, the task's wait before its
+        // stamping turn (command window, send permit, Text negotiation) is bounded by
+        // `preIssueTimeout` from here, and its command deadline, `commandTimeout`, starts in its
+        // stamping turn (`sendFrames`), so time spent waiting to be issued never shortens it.
+        // Either one expiring fails the session with `timedOut`, a reconnect. An explicit
+        // `timeout` (the barrier's remaining recovery window) bounds the whole call from here,
+        // as before: the stamping turn never restarts it, so no call waits longer in total than
+        // its caller allowed.
         do {
-            return try await withDeadline(timeout: timeout) {
+            return try await withDeadline(timeout: timeout, task: tag) {
                 try await self.executeTask(
-                    command, lun: lun, output: output, validateBeforeSend: validateBeforeSend,
-                    attribute: attribute)
+                    tag, command: command, lun: lun, output: output,
+                    validateBeforeSend: validateBeforeSend, attribute: attribute)
             }
         } catch let withdrawn as WithdrawnSCSICommand {
             if withdrawn.afterIssue { await failOperation(withdrawn.reason) }
             throw withdrawn
+        } catch is CancellationError
+            where Task.isCancelled && tasks[tag]?.isStamped == false && failureReason == nil
+        {
+            // Cancelled before its stamping turn (§10.2 (vi), I18): its Command PDU never
+            // reached the transport, so it used no CmdSN and is in neither mutation set. It is
+            // withdrawn and the session stays usable. A task that is stamped, or that a failed
+            // session ended first, takes the paths below, as before.
+            throw NotIssued(reason: CancellationError())
         } catch let error as ProtocolError {
-            if case .scsiFailure(let status, let data) = error {
-                hasUnconfirmedMutation = false
-                hasUnansweredMutation = false
+            if case .scsiFailure(let status, let data) = error, tasks[tag]?.statusFailure == error {
+                // Its own status, as route() validated it for this tag (`statusFailure`).
+                unconfirmedMutations.remove(tag)
+                unansweredMutations.remove(tag)
                 let sense = status == 2 ? try? SCSISense(data: data) : nil
                 // Record before a probe can consume Unit Attention or retry the query.
                 if status == 0x18 || (status == 2 && (sense == nil || sense?.key == 6)) {
@@ -618,6 +789,10 @@ public actor ISCSISession {
                     await failOperation(error)
                 }
             } else {
+                // TODO(S4, §4.2): a `scsiFailure` that is not this task's own status is another
+                // task's failure relayed as the session's reason. It must arrive as
+                // `SessionEnded`, leaving this task's mutation tags in the sets (I5). At one task
+                // at a time there is no other task, so it cannot occur yet.
                 await failOperation(error)
             }
             throw error
@@ -628,81 +803,143 @@ public actor ISCSISession {
     }
 
     private func executeTask(
-        _ command: SCSICommand, lun: LogicalUnit, output: Data,
+        _ tag: UInt32, command: SCSICommand, lun: LogicalUnit, output: Data,
         validateBeforeSend: (@Sendable () throws -> Void)?, attribute: CommandTransfer.TaskAttribute
     ) async throws -> SCSIResult {
         guard let parameters else { throw ProtocolError.invalidState }
-        let tag = allocateTag()
         var transfer = try CommandTransfer(
             command: command, lun: lun, taskTag: tag, output: output,
             maximumSegmentLength: parameters.targetReceiveSegmentLength,
             maximumBurstLength: parameters.maximumBurstLength, attribute: attribute)
-        try await waitForCommandWindow()
-        activeTag = tag
-        writeLength = command.direction == .write ? Int(command.transferLength) : nil
-        writeRequiresExactTransfer = command.requiresExactTransfer
-        writeSubmitted = 0
-        writeBurstComplete = false
-        defer {
-            activeTag = nil
-            writeLength = nil
-            writeRequiresExactTransfer = false
-            writeSubmitted = 0
-            writeBurstComplete = false
-        }
+        try await waitForCommandWindow(for: tag)
         guard let current = self.parameters else { throw ProtocolError.invalidState }
+        // The CmdSN is stamped again when the PDU is admitted to the transport (A4).
         let request = try transfer.request(
             commandSequenceNumber: current.commandSequenceNumber,
-            expectedStatusSequenceNumber: current.expectedStatusSequenceNumber)
-        try await send(request, validateBeforeSend: validateBeforeSend)
-        while true {
-            let response = try await receive()
-            switch try transfer.accept(
-                response,
-                expectedStatusSequenceNumber: self.parameters!.expectedStatusSequenceNumber)
-            {
-            case .waiting: continue
-            case .send(let pdus): try await sendData(pdus, validateBeforeSend: validateBeforeSend)
-            case .complete(let result):
-                hasUnconfirmedMutation = false
-                hasUnansweredMutation = false
-                return result
+            expectedStatusSequenceNumber: current.expectedStatusSequenceNumber,
+            immediateLength: 0)
+        // From here until this call stops reading, route() applies the task's PDUs to its
+        // transfer in the task's record and leaves R2Ts and the status in its slot (I14).
+        tasks.activate(
+            tag,
+            write: command.direction == .write
+                ? WriteAccounting(
+                    length: Int(command.transferLength),
+                    requiresExactTransfer: command.requiresExactTransfer) : nil,
+            transfer: transfer)
+        defer { tasks.finish(tag) }
+        do {
+            try await send(request, validateBeforeSend: validateBeforeSend)
+            while true {
+                // Invariant: an R2T is taken and its Data-Out begun (`beginDataOut`) in one
+                // turn, so a status routed in between finds it either still in the slot, which
+                // the status replaces (§10.2 (iii)), or in Data-Out, where route()'s write
+                // status checks apply.
+                switch try await nextEvent(for: tag) {
+                case .r2t(let pdus):
+                    try await sendData(pdus, for: tag, validateBeforeSend: validateBeforeSend)
+                case .complete(let result):
+                    unconfirmedMutations.remove(tag)
+                    unansweredMutations.remove(tag)
+                    return result
+                case .failure(let error):
+                    throw error
+                }
             }
+        } catch {
+            // A6, §10.2 (xi): the session failed, or stopped routing, while this call was still
+            // in a send (its Command PDU, or a Data-Out unit) after route() had validated the
+            // task's own status. That status is the call's outcome, as when the consumer takes it
+            // from its slot (`nextEvent`), however the send ended: with the error the failure
+            // caused by resetting the transport, with the close of the failed session, or with
+            // an error of its own. Only what `takeOwnStatus` checks still wins, and a cancelled
+            // caller's call ends with the cancellation, (x) below. Invariant: the session's
+            // failure is still acted on here (`failOperation`), as `executeCommand` acts on any
+            // other error: when this call's own send failed, nothing else tears the session down.
+            if !(error is CancellationError), tasks[tag]?.isStamped == true,
+                failureReason != nil || taskFailure != nil, let status = try takeOwnStatus(tag)
+            {
+                switch status {
+                case .complete(let result):
+                    unconfirmedMutations.remove(tag)
+                    unansweredMutations.remove(tag)
+                    await failOperation(error)
+                    return result
+                case .failure(let failure):
+                    // `executeCommand` removes the tag from the mutation sets for its own status.
+                    await failOperation(error)
+                    throw failure
+                case .r2t: break  // `takeOwnStatus` never takes an R2T.
+                }
+            }
+            // §10.2 (x). Invariant: a stamped task that ends without its own status because its
+            // caller was cancelled records the session's failure in this actor turn, the one in
+            // which the deferred `finish` stops routing its tag. A late status for that tag then
+            // meets a failed session (a reconnect), never an unknown tag (a protocol error, which
+            // would stop the disk instead).
+            if error is CancellationError, tasks[tag]?.isStamped == true {
+                recordFailure(CancellationError())
+            }
+            throw error
         }
     }
 
-    private func sendData(_ pdus: [PDU], validateBeforeSend: (@Sendable () throws -> Void)?)
-        async throws
-    {
-        sendingWriteData = true
-        writeBurstComplete = false
-        defer { sendingWriteData = false }
+    private func sendData(
+        _ pdus: [PDU], for tag: UInt32, validateBeforeSend: (@Sendable () throws -> Void)?
+    ) async throws {
+        tasks.beginDataOut(tag, transferTag: pdus.first?.transferTag ?? UInt32.max)
+        defer { tasks.endDataOut(tag) }
         // An R2T may already have been expanded using the previous receive limit.
         // Re-slice under the send permit, after any Text exchange has committed.
         // DataSN remains contiguous across the whole R2T, even when a limit shrinks.
+        // Frames are cut as one per permit would cut them: at the current limit, within each
+        // PDU. Without per-frame checks (no `validateBeforeSend`, no reserved command),
+        // consecutive frames go out together as one send unit: at least one frame, more while
+        // the unit's payload stays within `sendUnitLength`. F is set only on the R2T's last frame.
+        // Invariant: the frame carrying F is always a send unit of its own. The task's submitted
+        // count and burst completion then reach their final values only when F itself is
+        // admitted, so a status the target sends after reading an earlier frame still meets
+        // route()'s "premature write status" and "write status during Data-Out" checks, as when
+        // every frame was its own send.
+        let grouped = validateBeforeSend == nil && reservedCommand == nil
+        let pdus = pdus.filter { !$0.data.isEmpty }
         var sequence: UInt32 = 0
-        for pdu in pdus {
-            var offset = 0
-            while offset < pdu.data.count {
-                try await acquireSend(for: pdu)
-                do {
-                    guard let parameters else { throw ProtocolError.invalidState }
-                    let count = min(parameters.targetReceiveSegmentLength, pdu.data.count - offset)
+        var index = 0
+        var offset = 0
+        while index < pdus.count {
+            try await acquireSend(for: pdus[index])
+            do {
+                guard let parameters else { throw ProtocolError.invalidState }
+                let segmentLength = parameters.targetReceiveSegmentLength
+                var frames: [PDU] = []
+                var payload = 0
+                repeat {
+                    let pdu = pdus[index]
+                    let count = min(segmentLength, pdu.data.count - offset)
+                    let carriesFinal = offset + count == pdu.data.count && pdu.flags & 0x80 != 0
+                    if !frames.isEmpty && (carriesFinal || payload + count > Self.sendUnitLength) {
+                        break
+                    }
                     var header = pdu.header
                     header[1] = offset + count == pdu.data.count ? pdu.flags : 0
                     header.put(sequence, at: 36)
                     header.put(pdu.bufferOffset + UInt32(offset), at: 40)
                     let start = pdu.data.startIndex + offset
-                    let frame = try PDU(
-                        header: header, data: Data(pdu.data[start..<(start + count)]))
-                    try await sendFrame(frame, login: false, validateBeforeSend: validateBeforeSend)
-                    offset += count
+                    frames.append(try PDU(header: header, data: pdu.data[start..<(start + count)]))
+                    payload += count
                     sequence &+= 1
-                    await sendGate.release()
-                } catch {
-                    await sendGate.release()
-                    throw error
-                }
+                    offset += count
+                    if offset == pdu.data.count {
+                        index += 1
+                        offset = 0
+                    }
+                    if carriesFinal { break }
+                } while grouped && index < pdus.count
+                try await sendFrames(frames, login: false, validateBeforeSend: validateBeforeSend)
+                await sendGate.release()
+            } catch {
+                await sendGate.release()
+                throw error
             }
         }
     }
@@ -711,9 +948,9 @@ public actor ISCSISession {
         guard state == .ready, configuration.targetName == nil else {
             throw state == .closing ? ProtocolError.targetEvent(1) : ProtocolError.invalidState
         }
-        guard !inFlight else { throw ProtocolError.busy }
-        inFlight = true
-        defer { inFlight = false }
+        guard !exchangeInProgress else { throw ProtocolError.busy }
+        control = .discovery
+        defer { control = nil }
         do { return try await withDeadline { try await self.discoverTargets() } } catch {
             await failOperation(error)
             throw error
@@ -725,9 +962,9 @@ public actor ISCSISession {
         var transferTag = UInt32.max
         var data = Data()
         var first = true
-        try await waitForCommandWindow()
-        activeTag = tag
-        defer { activeTag = nil }
+        try await waitForCommandWindow(for: tag)
+        controlTag = tag
+        defer { controlTag = nil }
         for _ in 0..<256 {
             guard let parameters else { throw ProtocolError.invalidState }
             var header = Array(repeating: UInt8(0), count: 48)
@@ -766,10 +1003,10 @@ public actor ISCSISession {
         guard state == .ready else {
             throw state == .closing ? ProtocolError.targetEvent(1) : ProtocolError.invalidState
         }
-        guard !inFlight else { throw ProtocolError.busy }
+        guard !exchangeInProgress else { throw ProtocolError.busy }
         try reserveLogout()
-        inFlight = true
-        defer { inFlight = false }
+        control = .logout
+        defer { control = nil }
         do {
             await stopNegotiating(ProtocolError.connectionClosed)
             try await withDeadline { try await self.logoutTask() }
@@ -783,10 +1020,10 @@ public actor ISCSISession {
     }
 
     private func logoutTask() async throws {
-        guard let parameters, logoutPhase == .waiting, let tag = activeTag else {
+        guard let parameters, logoutPhase == .waiting, let tag = controlTag else {
             throw ProtocolError.invalidState
         }
-        defer { activeTag = nil }
+        defer { controlTag = nil }
         var header = Array(repeating: UInt8(0), count: 48)
         header[0] = 0x46
         header[1] = 0x80
@@ -844,7 +1081,7 @@ public actor ISCSISession {
             if let closingTask { return await closingTask.value }
             if let targetLogoutResult { return targetLogoutResult }
         }
-        guard !Task.isCancelled, state == .ready, !inFlight else {
+        guard !Task.isCancelled, state == .ready, !exchangeInProgress else {
             await close()
             return false
         }
@@ -862,7 +1099,7 @@ public actor ISCSISession {
             return false
         }
         // Reserve admission before creating a task that can suspend or run later.
-        inFlight = true
+        control = .gracefulClose
         let task = Task { await self.finishClosing() }
         closingTask = task
         return await task.value
@@ -870,7 +1107,7 @@ public actor ISCSISession {
 
     private func finishClosing() async -> Bool {
         defer {
-            inFlight = false
+            control = nil
             closingTask = nil
             terminalLogoutSignal = nil
         }
@@ -893,12 +1130,14 @@ public actor ISCSISession {
     }
 
     private func reserveLogout() throws {
-        guard state == .ready, parameters != nil, logoutPhase == .inactive, activeTag == nil else {
+        guard state == .ready, parameters != nil, logoutPhase == .inactive, controlTag == nil,
+            tasks.isEmpty
+        else {
             throw ProtocolError.invalidState
         }
         noteStorageDisruption()
         logoutPhase = .waiting
-        activeTag = allocateTag()
+        controlTag = allocateTag()
     }
 
     private func send(
@@ -924,7 +1163,16 @@ public actor ISCSISession {
             try checkDeadlines()
             while waitsForNegotiation(pdu) {
                 guard negotiationWaiters.count < 128 else { throw ProtocolError.busy }
-                try await withCheckedThrowingContinuation { negotiationWaiters.append($0) }
+                try await withCheckedThrowingContinuation {
+                    (continuation: CheckedContinuation<Void, any Error>) in
+                    // `callerCancelled` ends this wait for a task not yet stamped (§10.2 (vi)).
+                    if tasks[pdu.taskTag]?.callerCancelled == true {
+                        continuation.resume(throwing: CancellationError())
+                    } else {
+                        negotiationWaiters.append(
+                            TagWaiter(tag: pdu.taskTag, continuation: continuation))
+                    }
+                }
                 try Task.checkCancellation()
                 try checkDeadlines()
             }
@@ -938,6 +1186,22 @@ public actor ISCSISession {
     private func sendFrame(
         _ pdu: PDU, login: Bool, validateBeforeSend: (@Sendable () throws -> Void)? = nil
     ) async throws {
+        try await sendFrames([pdu], login: login, validateBeforeSend: validateBeforeSend)
+    }
+
+    /// Admits `frames` to the transport as one send. More than one frame is a send unit: Data-Out
+    /// PDUs of one task, in wire order, none carrying F (the final frame goes alone). Every check
+    /// applies to the unit as to one frame, and its whole payload is accounted at admission.
+    private func sendFrames(
+        _ frames: [PDU], login: Bool, validateBeforeSend: (@Sendable () throws -> Void)? = nil
+    ) async throws {
+        let pdu = frames[0]
+        guard
+            frames.count == 1
+                || frames.allSatisfy({
+                    $0.opcode == 0x05 && $0.taskTag == pdu.taskTag && $0.flags & 0x80 == 0
+                })
+        else { throw ProtocolError.invalidState }
         try Task.checkCancellation()
         try checkDeadlines()
         if [UInt8(0x01), 0x05].contains(pdu.opcode),
@@ -966,50 +1230,71 @@ public actor ISCSISession {
             if !targetReply || logoutPhase == .responseReceived { return }
         }
         var frame = pdu
-        if !login {
+        var bytes: Data
+        if login {
+            bytes = pdu.encoded()
+        } else {
             guard let parameters else { throw ProtocolError.invalidState }
-            var header = pdu.header
-            header.put(parameters.expectedStatusSequenceNumber, at: 28)
-            switch pdu.opcode {
-            case 0x00, 0x04, 0x06:
-                // Immediate requests use the next CmdSN actually admitted to the transport.
-                header.put(parameters.commandSequenceNumber, at: 24)
-            case 0x01:
-                guard header.uint32(at: 24) == parameters.commandSequenceNumber else {
-                    throw ProtocolError.invalidState
+            bytes = Data(
+                capacity: frames.reduce(0) {
+                    $0 + PDU.frameLength(dataLength: $1.data.count, digests: parameters.digests)
+                })
+            for (index, each) in frames.enumerated() {
+                var header = each.header
+                header.put(parameters.expectedStatusSequenceNumber, at: 28)
+                switch each.opcode {
+                case 0x00, 0x04, 0x06:
+                    // Immediate requests use the next CmdSN actually admitted to the transport.
+                    header.put(parameters.commandSequenceNumber, at: 24)
+                case 0x01:
+                    // Stamped here, under the send permit, like immediate requests (A4). The
+                    // CmdSN advances below, after every check that can still withdraw it.
+                    header.put(parameters.commandSequenceNumber, at: 24)
+                case 0x05: break  // Data-Out has no CmdSN; preserve its reserved bytes.
+                default: throw ProtocolError.invalidState
                 }
-            case 0x05: break  // Data-Out has no CmdSN; preserve its reserved bytes.
-            default: throw ProtocolError.invalidState
+                let stamped = try PDU(header: header, data: each.data)
+                stamped.encode(into: &bytes, digests: parameters.digests)
+                if index == 0 { frame = stamped }
             }
-            frame = try PDU(header: header, data: pdu.data)
         }
-        let bytes = frame.encoded(digests: login ? DigestPolicy() : parameters!.digests)
         // Encoding and waiting for the send gate also consume the exchange's budget.
         try Task.checkCancellation()
+        // The stamping turn of a Command PDU: a task whose caller was cancelled before it is
+        // withdrawn here, with no CmdSN used (§10.2 (vi)). From here on, in this turn, it is
+        // stamped, and a cancellation of its caller fails the session (`callerCancelled`).
+        if pdu.opcode == 0x01, tasks[pdu.taskTag]?.callerCancelled == true {
+            throw CancellationError()
+        }
         try checkDeadlines()
         do { try validateBeforeSend?() } catch {
             throw WithdrawnSCSICommand(reason: error, afterIssue: pdu.opcode == 0x05)
         }
         if pdu.opcode == 0x05 {
-            guard pdu.taskTag == activeTag, let writeLength,
-                pdu.data.count <= writeLength - writeSubmitted
+            let payload = frames.reduce(0) { $0 + $1.data.count }
+            guard let write = tasks.routable(pdu.taskTag)?.write,
+                payload <= write.length - write.submitted
             else { throw ProtocolError.invalidState }
             // Count frames admitted to the transport, not all Data-Out PDUs built for an R2T.
             // A reply may legitimately arrive before the final send completion callback.
-            writeSubmitted += pdu.data.count
-            writeBurstComplete = pdu.flags & 0x80 != 0
+            // Only the R2T's last frame carries F, and it is admitted alone (see `sendData`).
+            tasks.noteDataOut(pdu.taskTag, payload: payload, final: pdu.flags & 0x80 != 0)
         }
         if pdu.opcode == 0x01 {
             // A queued command is not yet sent. Advance only after the final admission checks,
             // before awaiting a callback that may follow a legitimate early peer response.
+            if let stamped = parameters?.commandSequenceNumber {
+                tasks.markStamped(pdu.taskTag, commandSequenceNumber: stamped)
+            }
+            startCommandDeadline(of: pdu.taskTag)
             parameters?.commandSequenceNumber &+= 1
             if pdu.flags & 0x20 != 0 || [UInt8(0x35), 0x91].contains(pdu.header[32]) {
-                hasUnansweredMutation = true
+                unansweredMutations.insert(pdu.taskTag)
             }
             if RecoveringSession.requiresConfirmedMutation
                 && (pdu.flags & 0x20 != 0 || [UInt8(0x35), 0x91].contains(pdu.header[32]))
             {
-                hasUnconfirmedMutation = true
+                unconfirmedMutations.insert(pdu.taskTag)
             }
         }
         if pdu.opcode == 0x06 {
@@ -1037,15 +1322,21 @@ public actor ISCSISession {
             }
         }
         do {
+            let bytes = bytes
             if pdu.opcode == 0x06, let signal = terminalLogoutSignal {
                 guard let admitted = transport as? any SendAdmissionTransport else {
                     throw ProtocolError.invalidState
                 }
-                try await admitted.send(bytes) { submit in
-                    try signal.whileConsumed { submit() }
+                try await Self.shielded {
+                    try await admitted.send(bytes) { submit in
+                        try signal.whileConsumed { submit() }
+                    }
                 }
-            } else {
+            } else if login {
                 try await transport.send(bytes)
+            } else {
+                let transport = transport
+                try await Self.shielded { try await transport.send(bytes) }
             }
         } catch {
             // Publish the failed send while this frame still owns the send gate.
@@ -1056,10 +1347,28 @@ public actor ISCSISession {
         }
     }
 
+    /// Runs a transport send after login in a task of its own, so that no cancellation of the task
+    /// that sends reaches it (§10.2 (xii)): neither a caller's (a stamped task's, or an exchange's)
+    /// nor the session's own (`withDeadline`'s `cancelAll()`, `stopNegotiating`, and the target
+    /// logout's, the probe's and the reply sender's tasks). `TCPTransport` closes its connection
+    /// gracefully when an operation's task is cancelled, and a graceful close delivers what the
+    /// kernel has buffered, a WRITE's Data-Out included, even when the session's reset follows it.
+    /// Invariant: the send ends only when it completes, by the transport's own timeout, or by the
+    /// session's `reset()` or `close()`. Each of those cancellations comes with a failure, whose
+    /// `stopReceiving` resets the connection, or with a deliberate close, which closes it; or it
+    /// ends a negotiation before a logout (deliberate, or asked for by the target), whose Text
+    /// Request's send then completes on the healthy connection before the Logout goes out, so the
+    /// logout stays graceful. A login's sends are not shielded: a failed login discards nothing,
+    /// and it is closed gracefully as before.
+    private static func shielded(_ send: @escaping @Sendable () async throws -> Void) async throws {
+        try await Task { try await send() }.value
+    }
+
+    /// The next response of the login or of the control exchange (discovery, logout).
     private func receive() async throws -> PDU {
         try checkDeadlines()
         if state == .ready || state == .closing {
-            let response = try await responses.next()
+            let response = try await nextControlResponse()
             try checkDeadlines()
             return response
         }
@@ -1108,18 +1417,13 @@ public actor ISCSISession {
 
     private func startReceiving() {
         let transport = transport
-        let responses = responses
         receiverTask = Task.detached { [weak self] in
             do {
                 while let context = await self?.readContext() {
                     let bytes = try await transport.receive(
                         maximumLength: context.maximum, waitingForActivity: context.idle)
-                    guard let pdus = try await self?.decode(bytes, maximum: context.maximum) else {
-                        return
-                    }
-                    for pdu in pdus {
-                        if try await self?.route(pdu) == true { try await responses.put(pdu) }
-                    }
+                    guard try await self?.routeReceived(bytes, maximum: context.maximum) == true
+                    else { return }
                 }
             } catch { await self?.fail(error) }
         }
@@ -1138,7 +1442,25 @@ public actor ISCSISession {
         guard state == .ready || state == .closing, logoutPhase != .responseReceived else {
             return nil
         }
-        return (min(65_536, decoder.bytesNeeded), decoder.isAtFrameBoundary)
+        // A receive returns what has arrived, up to this bound: several PDUs, or part of one.
+        return (Self.receiveLength, decoder.isAtFrameBoundary)
+    }
+
+    /// Decodes one receive and routes its PDUs in wire order (I14). Invariant: routing a SCSI
+    /// task's PDU never suspends, so the task PDUs of one receive are routed in one actor turn,
+    /// before any task's consumer can take an event; only the bounded control exceptions
+    /// (a Text negotiation response, the target-requested Logout and its response, and a
+    /// response for the control exchange's reader) can let other turns run in between. Returns
+    /// false once the session reads no further PDU.
+    private func routeReceived(_ bytes: Data, maximum: Int) async throws -> Bool {
+        let pdus = try decode(bytes, maximum: maximum)
+        for (index, pdu) in pdus.enumerated() {
+            // Route a later PDU of the same receive only while the session would still read
+            // one: never past the final Logout Response.
+            if index > 0, readContext() == nil { return false }
+            if try await route(pdu) { try await deliverToControl(pdu) }
+        }
+        return true
     }
 
     private func decode(_ bytes: Data, maximum: Int) throws -> [PDU] {
@@ -1158,8 +1480,10 @@ public actor ISCSISession {
         }
     }
 
-    /// Acknowledge all PDUs in wire order, before handing a response to the command consumer.
-    /// Target pings and our ping replies are handled here even when no command is running.
+    /// Acknowledge all PDUs in wire order. A SCSI task's PDU is applied to the task in this turn
+    /// (`applyToTask`); target pings and our ping replies are handled here even when no command
+    /// is running. Returns true when the PDU is for the control exchange's reader, which the
+    /// receiver then hands it to.
     private func route(_ pdu: PDU) async throws -> Bool {
         do {
             try checkDeadlines()
@@ -1213,7 +1537,7 @@ public actor ISCSISession {
                     try await targetLogoutResponses.put(pdu)
                     return false
                 }
-                guard pdu.taskTag == targetLogout.retiredTag,
+                guard targetLogout.retiredTags.contains(pdu.taskTag),
                     [0x21, 0x25, 0x31, 0x24].contains(pdu.opcode)
                 else {
                     throw ProtocolError.malformed("response during requested logout")
@@ -1221,26 +1545,38 @@ public actor ISCSISession {
                 try acknowledge(pdu)
                 return false
             }
-            guard let activeTag, pdu.taskTag == activeTag else {
-                throw ProtocolError.malformed("unsolicited task response")
-            }
-            if pdu.opcode == 0x21, let writeLength {
-                if pdu.header[3] == 0 {
-                    let residual = pdu.flags & 0x02 == 0 ? 0 : Int(pdu.residualCount)
-                    // Reject a short block write here, before handing it to a consumer that
-                    // may still be suspended in Data-Out. No remaining frames may be admitted.
-                    guard !writeRequiresExactTransfer || residual == 0 else {
-                        throw ProtocolError.malformed("short block transfer")
+            // Invariant: no copy of the task's record outlives this block. A copy holds its
+            // transfer, so `applyToTask` would then copy the received data on every Data-In.
+            let routesToTask: Bool
+            if let task = tasks.routable(pdu.taskTag) {
+                routesToTask = true
+                if pdu.opcode == 0x21, let write = task.write {
+                    if pdu.header[3] == 0 {
+                        let residual = pdu.flags & 0x02 == 0 ? 0 : Int(pdu.residualCount)
+                        // Reject a short block write here, before handing it to a consumer that
+                        // may still be suspended in Data-Out. No remaining frames may be admitted.
+                        guard !write.requiresExactTransfer || residual == 0 else {
+                            throw ProtocolError.malformed("short block transfer")
+                        }
+                        guard residual <= write.length, write.submitted == write.length - residual
+                        else {
+                            throw ProtocolError.malformed("premature write status")
+                        }
+                    } else if case .dataOut = task.phase, !write.burstComplete {
+                        // An error may end a command after the last requested R2T burst,
+                        // even when the target never solicited the rest of the command.
+                        // Its F PDU can reach the target before our send callback returns.
+                        throw ProtocolError.malformed("write status during Data-Out")
                     }
-                    guard residual <= writeLength, writeSubmitted == writeLength - residual else {
-                        throw ProtocolError.malformed("premature write status")
-                    }
-                } else if sendingWriteData && !writeBurstComplete {
-                    // An error may end a command after the last requested R2T burst,
-                    // even when the target never solicited the rest of the command.
-                    // Its F PDU can reach the target before our send callback returns.
-                    throw ProtocolError.malformed("write status during Data-Out")
                 }
+            } else if pdu.taskTag == controlTag {
+                routesToTask = false
+            } else {
+                // Neither a task that reads PDUs nor the control exchange: an unknown tag, or
+                // one whose status was already routed.
+                // TODO(S3a (ix)): a Reject for Data-Digest-Error fails the session as
+                // `digestMismatch` (A6) instead of arriving here.
+                throw ProtocolError.malformed("unsolicited task response")
             }
             try acknowledge(pdu)
             if pdu.opcode == 0x24, pdu.flags & 0x80 != 0 { discoveryTextPending = false }
@@ -1250,7 +1586,9 @@ public actor ISCSISession {
                 logoutPhase = .responseReceived
             }
             lastActivity = clock.now
-            return true
+            guard routesToTask else { return true }
+            try applyToTask(pdu)
+            return false
         } catch {
             // Fail admission in this actor turn. Cleanup may suspend, but a resumed sender
             // must already see a failed state before attempting another Data-Out frame.
@@ -1264,12 +1602,12 @@ public actor ISCSISession {
         // probeIfIdle() declines while a command or a Text negotiation is pending, so check
         // again later instead of polling an idle deadline that has already passed. The
         // negotiation's own watchdog bounds it; completion restarts from lastActivity.
-        let busy = inFlight || negotiation != nil
+        let busy = exchangeInProgress || negotiation != nil
         return (busy ? clock.now : lastActivity).advanced(by: heartbeatInterval)
     }
 
     private func probeIfIdle() async throws {
-        guard state == .ready, !inFlight, negotiation == nil,
+        guard state == .ready, !exchangeInProgress, negotiation == nil,
             clock.now >= lastActivity.advanced(by: heartbeatInterval)
         else { return }
         guard let parameters, heartbeat == nil else { throw ProtocolError.invalidState }
@@ -1316,13 +1654,22 @@ public actor ISCSISession {
         resumeCommandWindowIfOpen()
     }
 
-    private func waitForCommandWindow() async throws {
+    /// Waits until the window admits the next CmdSN, for the request with task tag `tag`.
+    private func waitForCommandWindow(for tag: UInt32) async throws {
         while let parameters,
             !SerialNumber.isWithin(
                 parameters.commandSequenceNumber, first: parameters.expectedCommandSequenceNumber,
                 last: parameters.maximumCommandSequenceNumber)
         {
-            try await withCheckedThrowingContinuation { windowWaiter = $0 }
+            try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<Void, any Error>) in
+                // `callerCancelled` ends this wait for a task not yet stamped (§10.2 (vi)).
+                if tasks[tag]?.callerCancelled == true {
+                    continuation.resume(throwing: CancellationError())
+                } else {
+                    windowWaiters.enqueue(TagWaiter(tag: tag, continuation: continuation))
+                }
+            }
         }
         guard state == .ready else { throw ProtocolError.connectionClosed }
     }
@@ -1333,9 +1680,197 @@ public actor ISCSISession {
                 parameters.commandSequenceNumber, first: parameters.expectedCommandSequenceNumber,
                 last: parameters.maximumCommandSequenceNumber)
         else { return }
-        let waiter = windowWaiter
-        windowWaiter = nil
-        waiter?.resume()
+        // Each waiter checks the window again when it runs, in arrival order.
+        for waiter in windowWaiters.removeAll() { waiter.continuation.resume() }
+    }
+
+    /// Applies a routed PDU of a SCSI task in this routing turn (I14): Data-In goes into the
+    /// task's transfer; an R2T, the task's status, or a protocol error its own PDU caused goes
+    /// into the task's slot (`SessionTaskTable.post`), and its waiting consumer is resumed to
+    /// take it. Nothing here waits for the consumer. A protocol error is rethrown and fails the
+    /// session; a non-GOOD status is the task's own outcome and leaves the session as it is.
+    private func applyToTask(_ pdu: PDU) throws {
+        let tag = pdu.taskTag
+        do {
+            guard let parameters else { throw ProtocolError.invalidState }
+            let event: TaskEvent
+            do {
+                switch try tasks.accept(
+                    pdu, for: tag,
+                    expectedStatusSequenceNumber: parameters.expectedStatusSequenceNumber)
+                {
+                case .waiting: return
+                case .send(let pdus): event = .r2t(pdus)
+                case .complete(let result): event = .complete(result)
+                }
+            } catch let error as ProtocolError {
+                guard case .scsiFailure = error else { throw error }
+                event = .failure(error)
+            }
+            try tasks.post(event, to: tag)?.resume()
+        } catch {
+            // The task's own PDU caused it: the task gets the error itself, in place of
+            // anything it has not taken.
+            try? tasks.post(.failure(error), to: tag)?.resume()
+            throw error
+        }
+    }
+
+    /// The next event `route()` left in task `tag`'s slot. A routed status wins over a later
+    /// failure of the session and over the close of the failed session (A6, §10.2 (xi)): the
+    /// task's own status there is taken before `failureReason` or `taskFailure` is met
+    /// (`takeOwnStatus`). An R2T or a protocol error its own PDU caused is not, nor is a
+    /// cancelled caller's status: for them `checkDeadlines` still applies on both sides of the
+    /// wait, as it did around a response read. Cancellation ends the wait; a session that stops
+    /// routing (`endTaskEvents`) wakes it.
+    private func nextEvent(for tag: UInt32) async throws -> TaskEvent {
+        if let status = try takeOwnStatus(tag) { return status }
+        try checkDeadlines()
+        try Task.checkCancellation()
+        while true {
+            if let status = try takeOwnStatus(tag) { return status }
+            if let event = tasks.takeEvent(tag) {
+                try checkDeadlines()
+                return event
+            }
+            if let taskFailure { throw taskFailure }
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation {
+                    (continuation: CheckedContinuation<Void, any Error>) in
+                    if Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                    } else if !tasks.setWaiter(tag, continuation) {
+                        continuation.resume(throwing: ProtocolError.invalidState)
+                    }
+                }
+            } onCancel: {
+                Task { await self.cancelEventWait(tag) }
+            }
+        }
+    }
+
+    /// Task `tag`'s own status from its slot (`SessionTaskTable.takeStatus`), for a caller that
+    /// is not cancelled (A6, §10.2 (xi)). Invariant: route() routes nothing once the session has
+    /// failed (its `checkDeadlines`), so a status in a slot was validated before any failure
+    /// recorded beside it, and neither that failure nor the close of the failed session replaces
+    /// it; only `checkOwnStatus` does. A cancelled caller's call ends as before (§10.2 (x)): its
+    /// status is not taken ahead of the session's failure. Invariant: the status leaves the slot
+    /// only after every check that can throw has passed, so a check never drops a status it does
+    /// not replace; when one throws, the status stays for `finish` to release.
+    private func takeOwnStatus(_ tag: UInt32) throws -> TaskEvent? {
+        guard !Task.isCancelled, tasks.holdsOwnStatus(tag) else { return nil }
+        try checkDeadlines(ownStatusOf: tag)
+        guard let status = tasks.takeStatus(tag) else { return nil }
+        // The mutation is answered from the turn its call takes its status (I5): a CHECK
+        // CONDITION no longer waits for the hops that carry it to `executeCommand`, which
+        // removes the tag again, so recovery reading the sets meanwhile sends no barrier for it.
+        unconfirmedMutations.remove(tag)
+        unansweredMutations.remove(tag)
+        return status
+    }
+
+    /// Whether `error`, ending SCSI task `tag`'s call, is the task's own non-GOOD status as
+    /// route() validated it (`statusFailure`), not a failure of the session relayed to it.
+    private func isOwnStatus(_ error: any Error, of tag: UInt32?) -> Bool {
+        guard let tag, let status = tasks[tag]?.statusFailure else { return false }
+        return (error as? ProtocolError) == status
+    }
+
+    private func cancelEventWait(_ tag: UInt32) {
+        tasks.removeWaiter(tag)?.resume(throwing: CancellationError())
+    }
+
+    /// The session stops routing to its SCSI tasks: every waiting consumer is woken, takes an
+    /// event already in its slot (A6), or else ends with the first error given, now and later.
+    private func endTaskEvents(_ error: any Error) {
+        if taskFailure == nil { taskFailure = error }
+        for waiter in tasks.removeAllWaiters() { waiter.resume() }
+    }
+
+    /// Hands a routed response to the control exchange's reader and returns once the reader
+    /// has taken it.
+    private func deliverToControl(_ pdu: PDU) async throws {
+        try Task.checkCancellation()
+        if let controlFailure { throw controlFailure }
+        guard controlResponse == nil else { throw ProtocolError.busy }
+        if let reader = controlReader {
+            controlReader = nil
+            reader.resume(returning: pdu)
+            return
+        }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                controlResponse = (pdu, continuation)
+            }
+        } onCancel: {
+            Task { await self.closeControlResponses(CancellationError()) }
+        }
+    }
+
+    /// The next response routed to the control exchange, or one left for an earlier one.
+    private func nextControlResponse() async throws -> PDU {
+        try Task.checkCancellation()
+        if let controlFailure { throw controlFailure }
+        guard controlReader == nil else { throw ProtocolError.busy }
+        if let response = controlResponse {
+            controlResponse = nil
+            response.receiver.resume()
+            return response.pdu
+        }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { controlReader = $0 }
+        } onCancel: {
+            Task { await self.closeControlResponses(CancellationError()) }
+        }
+    }
+
+    /// Ends every control read and hand-over, now and later, with the first error given.
+    private func closeControlResponses(_ error: any Error) {
+        guard controlFailure == nil else { return }
+        controlFailure = error
+        let response = controlResponse
+        let reader = controlReader
+        controlResponse = nil
+        controlReader = nil
+        reader?.resume(throwing: error)
+        response?.receiver.resume(throwing: error)
+    }
+
+    /// Queues the reply to a target's NOP-In (§10.2 (ii), A7). The reply waits for the send
+    /// permit in `controlSender`'s task, as its own waiter at the permit, never in a routing
+    /// turn; replies keep their order. A target that leaves more than `controlOutboxLimit`
+    /// replies waiting fails the session.
+    private func queueControlReply(_ reply: PDU) throws {
+        guard controlOutbox.count < Self.controlOutboxLimit else {
+            throw ProtocolError.limitExceeded("NOP-Out replies")
+        }
+        controlOutbox.append(reply)
+        guard controlSender == nil else { return }
+        controlSender = Task { [weak self] in await self?.sendControlReplies() }
+    }
+
+    /// Sends the queued replies one by one through the send permit. A failed send fails the
+    /// session, as it did when the routing turn sent the reply itself.
+    private func sendControlReplies() async {
+        while !controlOutbox.isEmpty {
+            let reply = controlOutbox.removeFirst()
+            do {
+                try await send(reply)
+            } catch {
+                controlOutbox.removeAll()
+                controlSender = nil
+                // A send ended after this task was cancelled (`stopReceiving` of a closing
+                // session cancels it, and that close ends the send, which the cancellation itself
+                // does not reach: `shielded`) leaves the teardown to that close. A send that
+                // failed on its own, or that a failure's reset ended (`stopReceiving` does not
+                // cancel this task then), fails the session: the first failure stays recorded, a
+                // closed session is left as it is (`fail`), and a repeated teardown only repeats
+                // the reset and the wake-ups, as the receiver's ended read does.
+                if !Task.isCancelled { await fail(error) }
+                return
+            }
+        }
+        controlSender = nil
     }
 
     private func handleControl(_ pdu: PDU) async throws -> Bool {
@@ -1404,7 +1939,9 @@ public actor ISCSISession {
             header.put(pdu.transferTag, at: 20)
             header.put(parameters.commandSequenceNumber, at: 24)
             header.put(parameters.expectedStatusSequenceNumber, at: 28)
-            try await send(PDU(header: header, data: pdu.data))
+            // §10.2 (ii): the reply waits for the send permit in the control outbox, not in this
+            // turn; CmdSN and ExpStatSN are stamped again when it is admitted.
+            try queueControlReply(PDU(header: header, data: pdu.data))
         }
         return true
     }
@@ -1414,7 +1951,12 @@ public actor ISCSISession {
             let tag = nextTag
             nextTag &+= 1
             if nextTag == UInt32.max { nextTag = 2 }
-            if tag != activeTag, tag != heartbeat?.tag, tag != negotiation?.tag { return tag }
+            if tag != controlTag, !tasks.contains(tag),
+                targetLogout?.retiredTags.contains(tag) != true, tag != heartbeat?.tag,
+                tag != negotiation?.tag
+            {
+                return tag
+            }
         }
     }
 
@@ -1460,15 +2002,33 @@ public actor ISCSISession {
         // rather than delivered after a later session's commands. This comes first, before
         // the reader's cancellation can close the connection gracefully. A failure recorded
         // after a completed Logout closes it as before.
+        // TODO(S3a (viii)): also when `unansweredMutations` is non-empty, `close()` included (I19).
         let discards = failureReason != nil && parameters != nil && logoutPhase != .responseReceived
-        if discards { await transport.reset() }
-        let window = windowWaiter
+        // Queued NOP-Out replies are dropped first, so nothing new is sent.
+        controlOutbox.removeAll()
+        if discards {
+            // Invariant: on a failure the reply sender is never cancelled, before or after the
+            // reset. No cancellation reaches a send after login (`shielded`, §10.2 (xii)), since
+            // cancelling a task suspended in `TCPTransport.send` closed the connection gracefully
+            // (`operation`'s cancellation handler calls `cancel()`), and once reset
+            // `TCPTransport` issues no graceful `cancel()` (`ConnectionEnd`). The reset ends a reply
+            // send still pending, with an error that fails the session again
+            // (`sendControlReplies`), which records nothing new; a sender still waiting for the
+            // permit meets the failure once it holds it. Either way the sender ends by itself and
+            // clears `controlSender`.
+            await transport.reset()
+        } else {
+            // A deliberate close, or the end after a completed Logout, closes gracefully anyway.
+            controlSender?.cancel()
+            controlSender = nil
+        }
+        let windows = windowWaiters.removeAll()
         let heartbeat = heartbeatWaiter
-        windowWaiter = nil
         heartbeatWaiter = nil
-        window?.resume(throwing: error)
+        for window in windows { window.continuation.resume(throwing: error) }
         heartbeat?.resume(throwing: error)
-        await responses.close(error)
+        closeControlResponses(error)
+        endTaskEvents(error)
         await targetLogoutResponses.close(error)
         await stopNegotiating(error)
         targetLogoutWatchdog?.cancel()
@@ -1482,7 +2042,12 @@ public actor ISCSISession {
 
     /// Admission must not depend on a watchdog being scheduled before a transport callback.
     /// Commands and an outstanding idle probe have independent, overlapping deadlines.
-    private func checkDeadlines(including deadline: ContinuousClock.Instant? = nil) throws {
+    /// `ownStatusOf`: the caller holds, or is about to take, SCSI task `tag`'s own status, which
+    /// route() validated before any failure recorded since; only `checkOwnStatus` applies then.
+    private func checkDeadlines(
+        including deadline: ContinuousClock.Instant? = nil, ownStatusOf tag: UInt32? = nil
+    ) throws {
+        if let tag { return try checkOwnStatus(of: tag, including: deadline) }
         if let failureReason { throw failureReason }
         guard state != .closed else { throw ProtocolError.connectionClosed }
         let now = clock.now
@@ -1490,6 +2055,27 @@ public actor ISCSISession {
             || targetLogout.map({ now >= $0.deadline }) == true
             || negotiation.map({ now >= $0.deadline }) == true
         {
+            recordFailure(ProtocolError.timedOut)
+            throw ProtocolError.timedOut
+        }
+    }
+
+    /// What still replaces SCSI task `tag`'s own status, which route() validated before any
+    /// failure recorded since (§10.2 (xi)): a close of the session before it failed
+    /// (`closedBeforeFailing`), and the expiry of the command's own deadline (`deadline`, the one
+    /// in force when its exchange ended, or its exchange's entry in `deadlines`). The caller's
+    /// cancellation, which also does, is checked by the callers (`takeOwnStatus`,
+    /// `withDeadline`). A failure of the session recorded after the status does not, nor does
+    /// the close of the failed session (recovery's teardown, or `fail` itself), nor does any
+    /// other deadline: a Text negotiation's, a requested logout's or another exchange's in
+    /// `deadlines` (at limit 1, an idle probe's), whose expiry only fails the session.
+    private func checkOwnStatus(of tag: UInt32, including deadline: ContinuousClock.Instant? = nil)
+        throws
+    {
+        guard !closedBeforeFailing else { throw ProtocolError.connectionClosed }
+        let now = clock.now
+        let own = taskDeadlines[tag].flatMap { deadlines[$0] }
+        if deadline.map({ now >= $0 }) == true || own.map({ now >= $0 }) == true {
             recordFailure(ProtocolError.timedOut)
             throw ProtocolError.timedOut
         }
@@ -1570,7 +2156,7 @@ public actor ISCSISession {
             lastActivity = clock.now
             let waiters = negotiationWaiters
             negotiationWaiters.removeAll()
-            for waiter in waiters { waiter.resume() }
+            for waiter in waiters { waiter.continuation.resume() }
         } catch {
             // A user/target Logout may supersede Text. Its own deadline and response
             // processing now own the connection; this cancelled worker must not abort it.
@@ -1590,7 +2176,7 @@ public actor ISCSISession {
         negotiationWatchdog = nil
         let waiters = negotiationWaiters
         negotiationWaiters.removeAll()
-        for waiter in waiters { waiter.resume(throwing: error) }
+        for waiter in waiters { waiter.continuation.resume(throwing: error) }
         await negotiationResponses.close(error)
     }
 
@@ -1613,13 +2199,16 @@ public actor ISCSISession {
         let reuse = logoutPhase == .waiting
         let tag: UInt32
         if reuse {
-            guard let activeTag else { throw ProtocolError.invalidState }
-            tag = activeTag
+            guard let controlTag else { throw ProtocolError.invalidState }
+            tag = controlTag
         } else {
             tag = allocateTag()
         }
+        // The exchange that was reading responses: a SCSI task past the window, or discovery.
+        var retired = tasks.routableTags
+        if let controlTag { retired.insert(controlTag) }
         targetLogout = TargetLogout(
-            tag: tag, retiredTag: activeTag,
+            tag: tag, retiredTags: retired,
             heartbeat: heartbeat.map { ($0.tag, $0.data) },
             deadline: min(deadline, overallDeadline),
             overallDeadline: overallDeadline, reusesLogout: reuse,
@@ -1631,14 +2220,14 @@ public actor ISCSISession {
             return
         }
         targetLogoutTask = Task { await self.finishTargetLogout(tag: tag) }
-        let window = windowWaiter
+        let windows = windowWaiters.removeAll()
         let ping = heartbeatWaiter
-        windowWaiter = nil
         heartbeatWaiter = nil
-        window?.resume(throwing: ProtocolError.targetEvent(1))
+        for window in windows { window.continuation.resume(throwing: ProtocolError.targetEvent(1)) }
         ping?.resume(throwing: ProtocolError.targetEvent(1))
         await stopNegotiating(ProtocolError.targetEvent(1))
-        await responses.close(ProtocolError.targetEvent(1))
+        closeControlResponses(ProtocolError.targetEvent(1))
+        endTaskEvents(ProtocolError.targetEvent(1))
     }
 
     private func armTargetLogoutWatchdog(_ deadline: ContinuousClock.Instant) {
@@ -1692,55 +2281,117 @@ public actor ISCSISession {
         }
     }
 
-    private func expireDeadline(_ id: UUID) async throws -> Bool {
+    /// The caller of SCSI task `tag` was cancelled (§10.2 (vi), I18). Invariant: this turn and
+    /// the task's stamping turn (`sendFrames`) decide, whichever runs first. A task not yet
+    /// stamped is marked, its wait for the command window or a Text negotiation ends at once,
+    /// and its stamping turn refuses it: it is withdrawn (`NotIssued`) with no CmdSN used, and
+    /// the session stays usable. A stamped task can't be withdrawn: the session fails, as
+    /// before. Once the task has left the table, its call decides alone.
+    private func callerCancelled(_ tag: UInt32) async {
+        if let cancellationNoticeDelay { await cancellationNoticeDelay() }
+        guard let task = tasks[tag] else { return }
+        guard !task.isStamped else {
+            await fail(CancellationError())
+            return
+        }
+        tasks.noteCallerCancelled(tag)
+        windowWaiters.remove { $0.tag == tag }?.continuation.resume(throwing: CancellationError())
+        if let index = negotiationWaiters.firstIndex(where: { $0.tag == tag }) {
+            negotiationWaiters.remove(at: index).continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    /// The stamping turn of SCSI task `tag` (I18): when its caller gave no timeout of its own,
+    /// its deadline, until now the pre-issue bound checked earlier in this turn, becomes the
+    /// command deadline, `commandTimeout` from now. Never earlier than the bound it replaces
+    /// (see `preIssueTimeout`), so the exchange's watchdog, asleep until that bound, only has to
+    /// sleep again when it wakes (`expireDeadline`).
+    private func startCommandDeadline(of tag: UInt32) {
+        guard let id = deadlinesRestartedAtStamp.removeValue(forKey: tag), deadlines[id] != nil
+        else { return }
+        deadlines[id] = clock.now.advanced(by: commandTimeout)
+    }
+
+    /// Fails the session and returns nil once deadline `id` has passed. Otherwise returns the
+    /// deadline to wait for, which a stamping turn may have moved later (I18).
+    private func expireDeadline(_ id: UUID) async throws -> ContinuousClock.Instant? {
         try Task.checkCancellation()
         // A completed exchange removes its token before cancelling/draining its watchdog.
         guard let deadline = deadlines[id] else { throw CancellationError() }
-        guard clock.now >= deadline else { return false }
+        guard clock.now >= deadline else { return deadline }
         await fail(ProtocolError.timedOut)
-        return true
+        return nil
     }
 
     /// Deadline covers the entire exchange, including a peer sending endless NOPs or fragments.
+    /// A cancelled caller fails the session, unless `task` names the SCSI task the exchange
+    /// runs: then `callerCancelled` decides. For a SCSI task without a `timeout` of its own the
+    /// deadline is first the pre-issue bound, and its stamping turn restarts it as the command
+    /// deadline (I18, `startCommandDeadline`); any other deadline is fixed from the call.
     private func withDeadline<Value: Sendable>(
-        timeout: Duration? = nil,
+        timeout: Duration? = nil, task: UInt32? = nil,
         _ work: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
-        let deadline = clock.now.advanced(by: timeout ?? commandTimeout)
+        let restartsAtStamp = timeout == nil && task != nil
+        let initial = clock.now.advanced(
+            by: timeout ?? (restartsAtStamp ? preIssueTimeout : commandTimeout))
         let id = UUID()
-        deadlines[id] = deadline
-        defer { deadlines.removeValue(forKey: id) }
+        deadlines[id] = initial
+        if restartsAtStamp, let task { deadlinesRestartedAtStamp[task] = id }
+        if let task { taskDeadlines[task] = id }
+        defer {
+            deadlines.removeValue(forKey: id)
+            if let task, deadlinesRestartedAtStamp[task] == id {
+                deadlinesRestartedAtStamp.removeValue(forKey: task)
+            }
+            if let task, taskDeadlines[task] == id { taskDeadlines.removeValue(forKey: task) }
+        }
+        // The deadline in force when the exchange ended, for the last check below.
+        var deadline = initial
         let result = try await withTaskCancellationHandler {
             try await withThrowingTaskGroup(of: Value.self) { group in
                 group.addTask { try await work() }
                 group.addTask { [clock] in
+                    var wake = initial
                     while true {
-                        try await clock.sleep(until: deadline)
-                        if try await self.expireDeadline(id) { throw ProtocolError.timedOut }
+                        try await clock.sleep(until: wake)
+                        guard let later = try await self.expireDeadline(id) else {
+                            throw ProtocolError.timedOut
+                        }
+                        wake = later
                     }
                 }
                 defer {
-                    deadlines.removeValue(forKey: id)
+                    deadline = deadlines.removeValue(forKey: id) ?? deadline
                     group.cancelAll()
                 }
                 do {
                     guard let result = try await group.next() else {
                         throw ProtocolError.connectionClosed
                     }
-                    try checkDeadlines()
+                    // A SCSI task's exchange (`executeTask`) returns only its own GOOD status,
+                    // which neither a failure recorded after route() validated it nor the close
+                    // of the failed session replaces (A6, §10.2 (xi)).
+                    try checkDeadlines(ownStatusOf: task)
                     try Task.checkCancellation()
                     return result
                 } catch {
-                    // Even a device error cannot keep an already expired session usable.
-                    try checkDeadlines()
+                    // Even a device error cannot keep an already expired session usable. The
+                    // task's own non-GOOD status is kept over a failure recorded after it, and
+                    // over the close of the failed session (A6, §10.2 (xi)).
+                    try checkDeadlines(ownStatusOf: isOwnStatus(error, of: task) ? task : nil)
                     throw error
                 }
             }
         } onCancel: {
-            Task { await self.fail(CancellationError()) }
+            if let task {
+                Task { await self.callerCancelled(task) }
+            } else {
+                Task { await self.fail(CancellationError()) }
+            }
         }
         // Draining cancelled children can suspend; check again before publishing success.
-        try checkDeadlines(including: deadline)
+        try checkDeadlines(including: deadline, ownStatusOf: task)
         try Task.checkCancellation()
         return result
     }

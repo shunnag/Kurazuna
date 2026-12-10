@@ -6,6 +6,24 @@ import Testing
 
 @testable import ISCSIFSBridge
 
+@Test(arguments: [
+    (27, 2, 1, false), (27, 2, 9, false), (27, 3, 0, true), (27, 3, 1, true), (28, 0, 0, true),
+])
+func fileSystemOperatingSystemSupport(major: Int, minor: Int, patch: Int, supported: Bool) {
+    let version = OperatingSystemVersion(
+        majorVersion: major, minorVersion: minor, patchVersion: patch)
+    #expect(ISCSIFileSystem.supportsOperatingSystem(version) == supported)
+}
+
+@Test func fileSystemEnforcesMinimumOperatingSystem() throws {
+    #expect(throws: POSIXError(.ENOTSUP)) {
+        try ISCSIFileSystem.requireSupportedOperatingSystem(
+            .init(majorVersion: 27, minorVersion: 2, patchVersion: 1))
+    }
+    try ISCSIFileSystem.requireSupportedOperatingSystem(
+        .init(majorVersion: 27, minorVersion: 3, patchVersion: 0))
+}
+
 private func containerDescriptor() throws -> ConnectionDescriptor {
     try ConnectionDescriptor(
         profileID: UUID(), portal: Portal("example.invalid"),

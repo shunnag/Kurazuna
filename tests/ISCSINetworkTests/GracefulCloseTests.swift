@@ -31,6 +31,15 @@ private actor CloseTransport: ByteTransport {
     }
 
     func send(_ data: Data) async throws {
+        // A send unit carries several Data-Out frames: take them one at a time.
+        for frame in try FrameSplitter.rawFrames(
+            data, digests: fullFeature ? digests : DigestPolicy())
+        {
+            try await takeFrame(frame)
+        }
+    }
+
+    private func takeFrame(_ data: Data) async throws {
         guard !isClosed else { throw ProtocolError.connectionClosed }
         var decoder = try PDUDecoder(
             maximumDataLength: 262_144, digests: fullFeature ? digests : DigestPolicy())

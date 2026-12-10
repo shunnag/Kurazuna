@@ -1,0 +1,19 @@
+{
+  "arguments" : [
+    ".silent",
+    ".deadline"
+  ],
+  "connections" : [
+    {
+      "connection" : 0,
+      "events" : [
+        "# connect",
+        "> Login I T csg=0 nsg=1 tsih=0 cid=0 itt=t0 cmdSN=+0 expStatSN=+0 dsl=109 keys=InitiatorName,SessionType,AuthMethod,TargetName",
+        "# close"
+      ],
+      "target" : 0
+    }
+  ],
+  "format" : 1,
+  "test" : "SessionMutationBarrierTests/aLoginThisSideGivesUpIsNotTakenForOneTheTargetClosed(_:_:)"
+}

@@ -2,7 +2,10 @@ import Foundation
 import ISCSICore
 
 /// One response slot with backpressure. The single reader never accumulates an unbounded queue
-/// while the command consumer is sending Data-Out or processing a previous response.
+/// while its consumer is busy. `ISCSISession` uses it for a target-requested Logout and for Text
+/// negotiation, two of the bounded exceptions to receiver liveness (I14); its control exchange
+/// (discovery, logout) has a slot of its own with these semantics, and each SCSI task a slot
+/// that the receiver never waits on.
 actor ResponseMailbox {
     private var response: PDU?
     private var consumer: CheckedContinuation<PDU, any Error>?

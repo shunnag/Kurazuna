@@ -496,8 +496,8 @@ public enum LUNVolumeFactory {
             // A managed connection can discover a legacy GPT using a read-only disk even
             // when the target cannot establish writable native recovery. It never publishes
             // a disk in that state. The image path applies its own geometry and access checks.
-            // A mounted HFS+ file reported successful F_FULLFSYNC without a GOOD
-            // target barrier. The normal app keeps true 4Kn read-only (DRV015).
+            // A mounted HFS+ file reported successful F_FULLFSYNC without a GOOD target barrier,
+            // so the native route stays read-only; 4Kn APFS and exFAT are writable via Disk.img.
             let requiresReadOnly =
                 nativePresentation == .partitionedReadOnly
                 || (checksPartitions

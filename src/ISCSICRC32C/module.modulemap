@@ -1,0 +1,4 @@
+module ISCSICRC32C {
+    header "ISCSICRC32C.h"
+    export *
+}

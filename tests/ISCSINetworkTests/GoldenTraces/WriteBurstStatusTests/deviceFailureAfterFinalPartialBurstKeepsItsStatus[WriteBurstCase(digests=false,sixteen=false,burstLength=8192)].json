@@ -1,0 +1,24 @@
+{
+  "arguments" : [
+    "WriteBurstCase(digests: false, sixteen: false, burstLength: 8192)"
+  ],
+  "connections" : [
+    {
+      "connection" : 0,
+      "events" : [
+        "> Login I T csg=0 nsg=1 tsih=0 cid=0 itt=t0 cmdSN=+0 expStatSN=+0 dsl=109 keys=InitiatorName,SessionType,AuthMethod,TargetName",
+        "< Login-Response T csg=0 nsg=1 itt=t0 status=0x00/0x00 dsl=39 keys=AuthMethod,TargetPortalGroupTag",
+        "> Login I T csg=1 nsg=3 tsih=0 cid=0 itt=t0 cmdSN=+0 expStatSN=+1 dsl=299 keys=HeaderDigest,DataDigest,MaxRecvDataSegmentLength,MaxConnections,InitialR2T,ImmediateData,MaxBurstLength,FirstBurstLength,MaxOutstandingR2T,DataPDUInOrder,DataSequenceInOrder,ErrorRecoveryLevel,DefaultTime2Wait,DefaultTime2Retain",
+        "< Login-Response T csg=1 nsg=3 itt=t0 status=0x00/0x00 dsl=282 keys=HeaderDigest,DataDigest,MaxRecvDataSegmentLength,MaxConnections,InitialR2T,ImmediateData,MaxBurstLength,FirstBurstLength,MaxOutstandingR2T,DataPDUInOrder,DataSequenceInOrder,ErrorRecoveryLevel,DefaultTime2Wait,DefaultTime2Retain",
+        "> SCSI-Command F W attr=SIMPLE lun=0 itt=t1 edtl=32768 cmdSN=+0 expStatSN=+2 cdb=2a000000000000004000000000000000 dsl=0",
+        "< R2T lun=0 itt=t1 ttt=x0 r2tSN=0 offset=0 length=8192",
+        "> Data-Out F lun=0 itt=t1 ttt=x0 expStatSN=+2 dataSN=0 offset=0 dsl=8192 hash=dbaee3acb7eaf137",
+        "< SCSI-Response U response=0x00 status=0x02 itt=t1 residual=24576 dsl=10 sense=72/03/0c/00",
+        "# close"
+      ],
+      "target" : 0
+    }
+  ],
+  "format" : 1,
+  "test" : "WriteBurstStatusTests/deviceFailureAfterFinalPartialBurstKeepsItsStatus(_:)"
+}

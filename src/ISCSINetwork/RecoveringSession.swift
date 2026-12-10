@@ -85,6 +85,11 @@ final class WriteProgress: Sendable {
     func note(_ generation: UInt64, epoch: UInt64) {
         issued.withLock { $0.append((generation, epoch)) }
     }
+    /// The command of `generation` was withdrawn before its stamping turn (§10.2 (vi)): it sent
+    /// nothing, so it is no longer counted as issued.
+    func forget(_ generation: UInt64) {
+        issued.withLock { $0.removeAll { $0.generation == generation } }
+    }
 
     @TaskLocal static var current: WriteProgress?
 
@@ -100,7 +105,7 @@ final class WriteProgress: Sendable {
 /// unanswered otherwise may still be held by the target: LIO holds the first reinstating login
 /// until the old session's tasks end, but not a second one with the same ISID made meanwhile.
 /// One whose connection the target closed is held no longer: tgt ends logins that way while its
-/// service is still being configured after a restart, and so did a relay (run 358, C6).
+/// service is still being configured after a restart, and a relay in between did the same.
 final class LoginExchangeRecord: Sendable {
     private let state = Mutex((awaiting: false, unanswered: false, closedByTarget: false))
 
@@ -253,8 +258,8 @@ public actor RecoveringSession {
     /// Check the owner's ticket before every command and Data-Out frame, including on retry.
     @TaskLocal public static var validateCommandBeforeIssue: (@Sendable () throws -> Void)?
     /// A native disk must stop if a submitted WRITE or cache barrier loses its outcome. Only the
-    /// native SCSI route (`NativeBlockBackend`) binds it. On every other route, 4Kn Disk.img
-    /// included, such a mutation is ordered by a barrier on the new session (see `settle`).
+    /// native SCSI route binds it. On every other route, 4Kn Disk.img included, such a mutation
+    /// is ordered by a barrier on the new session (see `settle`).
     @TaskLocal public static var requiresConfirmedMutation = false
 
     public enum Health: Sendable, Equatable { case unknown, ready, reconnecting, failed, closed }
@@ -425,15 +430,31 @@ public actor RecoveringSession {
 
     /// Runs the command on the current session. Eligible commands can wait for a
     /// revalidated session and retry. An unconfirmed mutation on the native route stops I/O.
+    /// `context` tells the session who issues the command (A1); it travels unchanged to every
+    /// session the command is sent on.
     func execute(
         _ command: SCSICommand, output: Data = Data(),
-        tracking coverage: SynchronizationCoverage? = nil, expectedEpoch: UInt64? = nil
+        tracking coverage: SynchronizationCoverage? = nil, expectedEpoch: UInt64? = nil,
+        context: IssueContext? = nil
     ) async throws -> SCSIResult {
         guard connect != nil else {
             if case .failed(let error) = phase { throw error }
             if let expectedEpoch, expectedEpoch != epoch { throw POSIXError(.ESTALE) }
-            return try await executeAdmitted(
-                command, output: output, on: current, epoch: epoch, tracking: coverage)
+            do {
+                return try await executeAdmitted(
+                    command, output: output, on: current, epoch: epoch, tracking: coverage,
+                    context: context)
+            } catch let withdrawn as NotIssued {
+                // §10.2 (vi) on the one session. A write callback that handed an earlier WRITE to
+                // it (one it still counts as issued: `executeAdmitted` forgets a withdrawn one)
+                // may have changed the medium in part, so the disk stops, as the cancelled
+                // session stopped it before; one that handed it none doesn't. `sent` isn't
+                // marked on this path, so `RemoteDisk.repeatingPasses` acts as it did.
+                if let progress = WriteProgress.current, progress.issuedCount > 0 {
+                    failStop(SessionRecoveryError.mutationInterrupted)
+                }
+                throw withdrawn
+            }
         }
         let mutating = command.direction == .write || [UInt8(0x35), 0x91].contains(command.cdb[0])
         let progress = WriteProgress.current
@@ -446,12 +467,27 @@ public actor RecoveringSession {
             {
                 throw TransferLimit(bytes: Int(limit * fingerprint.capacity.blockSize))
             }
-            // From here the target may receive the data, whatever this call reports.
-            if command.direction == .write { progress?.markSent() }
+            // From its stamping turn the target may receive the data, whatever this call
+            // reports; a command withdrawn before that turn (`NotIssued`) sent nothing. The
+            // commands of one write callback run one at a time, so nothing reads `sent` while
+            // this one is in the session: it is marked when the call ends, for every outcome
+            // but a withdrawal.
+            // TODO(S3a (vii)): mark it in the stamping turn, through `IssueContext`.
             do {
-                return try await executeAdmitted(
-                    command, output: output, on: session, epoch: admittedEpoch, tracking: coverage)
+                let result = try await executeAdmitted(
+                    command, output: output, on: session, epoch: admittedEpoch, tracking: coverage,
+                    context: context)
+                if command.direction == .write { progress?.markSent() }
+                return result
+            } catch let withdrawn as NotIssued {
+                // Withdrawn before its stamping turn (§10.2 (vi)): nothing of it reached the
+                // target and its session is intact, so nothing is recovered or sent again. A
+                // write callback that sent data before is latched, as by any cancellation; one
+                // that sent nothing is not. `RemoteDisk` reports it as the cancellation.
+                if progress?.sent == true { failStop(SessionRecoveryError.mutationInterrupted) }
+                throw withdrawn
             } catch {
+                if command.direction == .write { progress?.markSent() }
                 if Task.isCancelled {
                     // A cancelled write or synchronization, or any command of a write callback
                     // that already sent data, may have changed the medium in part. Its caller
@@ -489,7 +525,7 @@ public actor RecoveringSession {
 
     private func executeAdmitted(
         _ command: SCSICommand, output: Data, on session: ISCSISession, epoch: UInt64,
-        tracking coverage: SynchronizationCoverage?
+        tracking coverage: SynchronizationCoverage?, context: IssueContext?
     ) async throws -> SCSIResult {
         // Admission may wait across a reconnect, or be cancelled without issuing a command.
         // Attribute each attempt to the session that can actually receive it.
@@ -502,7 +538,16 @@ public actor RecoveringSession {
             // whatever the sector size; a pinned 4Kn one then fails with ESTALE (see `execute`).
             return try await session.executeCommand(
                 command, lun: lun, output: output, inspection: nil,
-                validateBeforeSend: Self.validateCommandBeforeIssue)
+                validateBeforeSend: Self.validateCommandBeforeIssue, context: context)
+        } catch let withdrawn as NotIssued {
+            // Its Command PDU never reached the transport (§10.2 (vi)), so its generation holds
+            // nothing in the target's cache and never keeps the disk dirty, even once the
+            // connection is reestablished; nor is it a command this write callback issued.
+            if let generation {
+                coverage?.withdraw(generation)
+                WriteProgress.current?.forget(generation)
+            }
+            throw withdrawn
         } catch let withdrawn as WithdrawnSCSICommand {
             // If Data-Out was refused, the session has closed with an outstanding WRITE.
             // It must not be reinstated to replay that command.
@@ -712,6 +757,14 @@ public actor RecoveringSession {
                 ? try await DiskProbe.blockLimits(session: session, lun: lun) : nil
             return .matches(maximumTransferBlocks: limits?.maximumTransferBlocks ?? 0)
         } catch {
+            if error is CancellationError, await session.state == .ready {
+                // A probe withdrawn before its stamping turn (§10.2 (vi)) leaves its session
+                // usable, but the device is still unconfirmed and the unit attention that asked
+                // for this is consumed: the session mustn't carry another command unchecked. It
+                // fails with the cancellation, as a cancelled probe's session always did, so it
+                // is recovered as a lost connection and the next login revalidates.
+                await session.failWithCancellation()
+            }
             guard await session.state == .ready else {
                 // A deferred status retires even a newly logged-in session. Preserve the
                 // reason before recovery can replace it and clear the error at the target.
@@ -946,8 +999,8 @@ public actor RecoveringSession {
         // command that timed out or was cut off. This relies on RFC 7143 session reinstatement
         // (section 6.3.5): the new login reuses this ISID with a TSIH of 0, so the target
         // must terminate the old session's iSCSI tasks. Reinstatement does not independently
-        // verify completion at the backstore. In the 4Kn TGT trial a write from a terminated
-        // client reached the backing sector after the replacement session's write (REC028).
+        // verify completion at the backstore. In a tgt test with 4096-byte sectors, a write from
+        // a terminated client reached the backing sector after the replacement session's write.
         // A mutation left unanswered is therefore ordered by a barrier on the new session
         // before anything is sent again (see `settle`), whatever the sector size. Only the
         // native route stops instead (`requiresConfirmedMutation`, see `handleTermination`).
@@ -1115,8 +1168,8 @@ public actor RecoveringSession {
     }
 
     /// The old session sent a WRITE or SYNCHRONIZE CACHE and got no status for it, and the
-    /// target may still apply it: tgt runs a terminated session's commands to completion
-    /// (REC028). Before the new session is published, this sends one SYNCHRONIZE CACHE covering
+    /// target may still apply it: tgt runs a terminated session's commands to completion.
+    /// Before the new session is published, this sends one SYNCHRONIZE CACHE covering
     /// the logical unit with the ORDERED task attribute, and nothing else until its status.
     /// The logical unit enables it only once every command ahead of it has completed (tgt
     /// waits for its queue to have no active command; FreeBSD CTL blocks it behind them),

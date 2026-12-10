@@ -2,6 +2,7 @@ import Foundation
 import ISCSICore
 import Network
 import OSLog
+import Synchronization
 
 public protocol ByteTransport: Sendable {
     func send(_ data: Data) async throws
@@ -111,6 +112,8 @@ public final class TCPTransport: ConnectableByteTransport, SendAdmissionTranspor
     private let readyCheck: (@Sendable (NWConnection) throws -> Void)?
     /// One underlying sleep serves the deadlines of every send and receive in flight.
     let deadlines = DeadlineTimer()
+    /// How the connection is ended: see `ConnectionEnd`.
+    private let end: ConnectionEnd
 
     public convenience init(
         portal: Portal, timeout: TimeInterval = 15, waitForConnectivity: Bool = true,
@@ -133,8 +136,10 @@ public final class TCPTransport: ConnectableByteTransport, SendAdmissionTranspor
         guard timeout.isFinite, (0.1...300).contains(timeout),
             let port = NWEndpoint.Port(rawValue: portal.port)
         else { throw ProtocolError.malformed("connection timeout or port") }
-        self.connection = NWConnection(
+        let connection = NWConnection(
             host: NWEndpoint.Host(portal.host), port: port, using: parameters)
+        self.connection = connection
+        self.end = ConnectionEnd(connection)
         self.timeout = timeout
         self.waitForConnectivity = waitForConnectivity
         self.localNetworkAccessWait = localNetworkAccessWait
@@ -250,8 +255,9 @@ public final class TCPTransport: ConnectableByteTransport, SendAdmissionTranspor
         }
     }
 
+    /// Closes gracefully, unless the connection was reset: then it leaves it to the reset.
     public func close() async {
-        connection.cancel()
+        end.cancel()
         deadlines.releaseWhenIdle()
     }
 
@@ -259,7 +265,7 @@ public final class TCPTransport: ConnectableByteTransport, SendAdmissionTranspor
     /// (`nw_connection_force_cancel`, Network/connection.h). The graceful `cancel()` doesn't
     /// guarantee whether sends still pending are delivered before the connection closes.
     public func reset() async {
-        connection.forceCancel()
+        end.forceCancel()
         deadlines.releaseWhenIdle()
     }
 
@@ -319,7 +325,7 @@ public final class TCPTransport: ConnectableByteTransport, SendAdmissionTranspor
         let timer: Task<Void, Never>? =
             waitingForActivity
             ? nil
-            : Task { [connection, deadlines] in
+            : Task { [end, deadlines] in
                 while !Task.isCancelled {
                     do {
                         try await deadlines.sleep(until: deadline.advanced(by: deadlineExtension()))
@@ -327,7 +333,7 @@ public final class TCPTransport: ConnectableByteTransport, SendAdmissionTranspor
                     guard clock.now >= deadline.advanced(by: deadlineExtension()) else { continue }
                     // A send or receive that timed out abandons the connection: reset it, so a
                     // send stuck behind a stalled peer is not delivered later.
-                    if completion.finish(.failure(timeoutError())) { connection.forceCancel() }
+                    if completion.finish(.failure(timeoutError())) { end.forceCancel() }
                     return
                 }
             }
@@ -338,9 +344,40 @@ public final class TCPTransport: ConnectableByteTransport, SendAdmissionTranspor
                 completion.install(continuation)
                 start(completion)
             }
-        } onCancel: { [connection] in
+        } onCancel: { [end] in
+            // Graceful, as before, unless the connection was reset (`ConnectionEnd`). The session
+            // never cancels a send in progress (`ISCSISession.shielded`): its cancellations reach
+            // only a receive here, and a login's operations.
             completion.finish(.failure(CancellationError()))
-            connection.cancel()
+            end.cancel()
+        }
+    }
+}
+
+/// Ends one connection, gracefully or by a reset, and issues no graceful `cancel()` after a
+/// `forceCancel()`. The first `forceCancel()` (`TCPTransport.reset()`, or an operation's own
+/// timeout) is final: `cancel()` does nothing afterwards, so neither `close()` nor a cancelled
+/// operation (the session's receive, cancelled after its reset) asks Network for a graceful close
+/// of a connection that is being given up. The flag is read and the connection cancelled under one
+/// lock, as it is set and the connection force-cancelled, so the two calls never cross. This
+/// orders the calls only; no effect of a `cancel()` after a `forceCancel()` has been measured.
+private final class ConnectionEnd: Sendable {
+    private let connection: NWConnection
+    private let reset = Mutex(false)
+
+    init(_ connection: NWConnection) { self.connection = connection }
+
+    /// The graceful `cancel()`, unless the connection was reset.
+    func cancel() {
+        reset.withLock { reset in
+            if !reset { connection.cancel() }
+        }
+    }
+
+    func forceCancel() {
+        reset.withLock { reset in
+            reset = true
+            connection.forceCancel()
         }
     }
 }

@@ -556,11 +556,11 @@ struct AppIssue: Identifiable {
                 self.readOnlyConnectionRequest != nil
                 ? String(
                     localized:
-                        "This disk uses 4K sectors and contains a Mac OS Extended volume. Kurazuna can write to 4K-sector disks only when every volume is APFS or ExFAT. You can connect read-only to view and copy files."
+                        "This disk uses 4K sectors and contains a Mac OS Extended volume. Kurazuna can write to 4K-sector disks only when every volume other than an EFI system partition is APFS or ExFAT. You can connect read-only to view and copy files."
                 )
                 : String(
                     localized:
-                        "This disk uses 4K sectors and contains a Mac OS Extended volume. Kurazuna can write to 4K-sector disks only when every volume is APFS or ExFAT. To view and copy files, choose Connect Read-Only from the Connect menu."
+                        "This disk uses 4K sectors and contains a Mac OS Extended volume. Kurazuna can write to 4K-sector disks only when every volume other than an EFI system partition is APFS or ExFAT. To view and copy files, choose Connect Read-Only from the Connect menu."
                 )
         } else if case AttachmentError.readOnlyContentRequired = error {
             title = String(localized: "Read-Only Connection Required")
@@ -568,11 +568,11 @@ struct AppIssue: Identifiable {
                 self.readOnlyConnectionRequest != nil
                 ? String(
                     localized:
-                        "Kurazuna can write to 4K-sector disks only when they use a GUID partition map and every volume is APFS or ExFAT. You can connect read-only to view and copy files."
+                        "Kurazuna can write to 4K-sector disks only when they use a GUID partition map and every volume other than an EFI system partition is APFS or ExFAT. You can connect read-only to view and copy files."
                 )
                 : String(
                     localized:
-                        "Kurazuna can write to 4K-sector disks only when they use a GUID partition map and every volume is APFS or ExFAT. To view and copy files, choose Connect Read-Only from the Connect menu."
+                        "Kurazuna can write to 4K-sector disks only when they use a GUID partition map and every volume other than an EFI system partition is APFS or ExFAT. To view and copy files, choose Connect Read-Only from the Connect menu."
                 )
         } else if case NativeSCSIController.AccessError.driverNotCurrent = error {
             title = String(localized: "Check the 4Kn Disk Driver")

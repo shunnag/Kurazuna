@@ -18,18 +18,29 @@ private actor NegotiatingTransport: ByteTransport {
     private let holdTextCallback: Bool
     private var heldText: CheckedContinuation<Void, any Error>?
     private(set) var writes: [PDU] = []
+    private(set) var r2tCount = 0
     private(set) var closed = false
     var textPending: Bool { text != nil }
     var dataPending: Bool { heldData != nil }
     var textCallbackPending: Bool { heldText != nil }
 
-    init(holdFirstData: Bool = false, holdTextCallback: Bool = false) throws {
-        login = try loginFixtures(normal: true)
+    init(
+        holdFirstData: Bool = false, holdTextCallback: Bool = false,
+        maximumBurstLength: Int = 262_144
+    ) throws {
+        login = try loginFixtures(normal: true, maximumBurstLength: maximumBurstLength)
         self.holdFirstData = holdFirstData
         self.holdTextCallback = holdTextCallback
     }
 
     func send(_ bytes: Data) async throws {
+        // A send unit carries several Data-Out frames: take them one at a time.
+        for frame in try FrameSplitter.rawFrames(bytes, digests: DigestPolicy()) {
+            try await takeFrame(frame)
+        }
+    }
+
+    private func takeFrame(_ bytes: Data) async throws {
         guard !closed else { throw ProtocolError.connectionClosed }
         var decoder = try PDUDecoder()
         let pdu = try #require(decoder.append(bytes).first)
@@ -54,6 +65,7 @@ private actor NegotiatingTransport: ByteTransport {
                 h.put(UInt32(44), at: 20)
                 h.put(pdu.header.uint32(at: 20), at: 44)
                 enqueue(try PDU(header: h).encoded())
+                r2tCount += 1
             }
         case 5:
             if holdFirstData, writes.filter({ $0.opcode == 5 }).count == 1 {
@@ -195,33 +207,55 @@ private func negotiationPhase(_ condition: @escaping @Sendable () async -> Bool)
     await session.close()
 }
 
-@Test func aReceiveLimitShrinkingDuringWriteReslicesOnlyUnsentDataWithoutReplaying() async throws {
-    let transport = try NegotiatingTransport(holdFirstData: true)
+@Test func oneMiBWriteCompletesWithOneR2T() async throws {
+    let transport = try NegotiatingTransport(maximumBurstLength: 1_048_576)
     let session = try await negotiatingSession(transport)
+    let output = Data(repeating: 0xA5, count: 1_048_576)
+    let result = try await session.execute(
+        .write10(lba: 0, blocks: 2048, blockSize: 512), lun: LogicalUnit(0), output: output)
+    #expect(result.residualCount == 0)
+    #expect(await transport.r2tCount == 1)
+    let writes = await transport.writes
+    #expect(writes.filter { $0.opcode == 1 }.count == 1)
+    let frames = writes.filter { $0.opcode == 5 }
+    #expect(frames.count == 128 && frames.allSatisfy { $0.data.count == 8192 })
+    #expect(frames.reduce(into: Data()) { $0.append($1.data) } == output)
+    #expect(await session.closeGracefully())
+}
+
+@Test func aReceiveLimitShrinkingDuringWriteReslicesOnlyUnsentDataWithoutReplaying() async throws {
+    let transport = try NegotiatingTransport(holdFirstData: true, maximumBurstLength: 1_048_576)
+    let session = try await negotiatingSession(transport)
+    // One R2T of 272 KiB: the first send unit holds 32 frames of 8,192 bytes (256 KiB).
+    let output = Data((0..<278_528).map { UInt8(truncatingIfNeeded: $0 / 512) })
     let writing = Task {
         try await session.execute(
-            SCSICommand.write10(lba: 0, blocks: 48, blockSize: 512), lun: LogicalUnit(0),
-            output: Data(repeating: 7, count: 24_576))
+            SCSICommand.write10(lba: 0, blocks: 544, blockSize: 512), lun: LogicalUnit(0),
+            output: output)
     }
     try await negotiationPhase { await transport.dataPending }
     try await transport.event()
     try await negotiationPhase { await session.textNegotiationInProgress }
     await transport.releaseData()
     try await negotiationPhase { await transport.textPending }
-    #expect(await transport.writes.filter { $0.opcode == 5 }.count == 1)
+    #expect(await transport.writes.filter { $0.opcode == 5 }.count == 32)
     try await transport.textReply("MaxRecvDataSegmentLength=512\0X-dev.soba.key=Yes\0")
     try await negotiationPhase { await transport.textPending }
-    #expect(await transport.writes.filter { $0.opcode == 5 }.count == 1)
+    #expect(await transport.writes.filter { $0.opcode == 5 }.count == 32)
     try await transport.textReply(final: true)
     _ = try await writing.value
+    // Later units, sent after the exchange committed, are cut at the new limit.
     let frames = await transport.writes.filter { $0.opcode == 5 }
-    #expect(frames.count == 33 && frames.first?.data.count == 8192)
-    #expect(frames.dropFirst().allSatisfy { $0.data.count == 512 })
+    #expect(frames.count == 64)
+    #expect(frames.prefix(32).allSatisfy { $0.data.count == 8192 })
+    #expect(frames.dropFirst(32).allSatisfy { $0.data.count == 512 })
     #expect(frames.map(\.dataSequenceNumber) == Array(0..<UInt32(frames.count)))
-    #expect(frames.map(\.bufferOffset) == [0] + (0..<32).map { 8192 + UInt32($0) * 512 })
+    let firstOffsets: [UInt32] = (0..<32).map { UInt32($0) * 8192 }
+    let laterOffsets: [UInt32] = (0..<32).map { 262_144 + UInt32($0) * 512 }
+    #expect(frames.map(\.bufferOffset) == firstOffsets + laterOffsets)
     #expect(frames.dropLast().allSatisfy { $0.flags & 0x80 == 0 })
     #expect(frames.last?.flags == 0x80)
-    #expect(frames.reduce(Data()) { $0 + $1.data } == Data(repeating: 7, count: 24_576))
+    #expect(frames.reduce(Data()) { $0 + $1.data } == output)
     #expect(await transport.writes.filter { $0.opcode == 1 }.count == 1)
     #expect(await session.state == .ready)
     #expect(await session.closeGracefully())
@@ -245,6 +279,43 @@ private func negotiationPhase(_ condition: @escaping @Sendable () async -> Bool)
     #expect(
         await transport.writes.filter { $0.opcode == 5 }.map(\.data.count)
             == Array(repeating: 512, count: 8))
+    #expect(await session.closeGracefully())
+}
+
+/// §10.2 (vi): a command whose caller is cancelled while it waits
+/// for a Text negotiation is withdrawn. The negotiation and the session carry on, and the next
+/// command takes the first CmdSN.
+@Test func aCommandCancelledWhileWaitingForATextNegotiationIsWithdrawn() async throws {
+    let transport = try NegotiatingTransport()
+    let session = try await negotiatingSession(transport)
+    try await transport.event()
+    try await negotiationPhase { await transport.textPending }
+    let waiting = Task {
+        try await session.executeCommand(
+            .testUnitReady(), lun: LogicalUnit(0), output: Data(), inspection: nil)
+    }
+    try await negotiationPhase { await session.negotiationWaitingCount == 1 }
+    waiting.cancel()
+    do {
+        _ = try await waiting.value
+        Issue.record("A cancelled command waiting for a Text negotiation completed")
+    } catch let withdrawn as NotIssued {
+        #expect(withdrawn.reason is CancellationError)
+    }
+    #expect(await session.negotiationWaitingCount == 0)
+    #expect(await session.textNegotiationInProgress)
+    #expect(await session.state == .ready)
+    try await transport.textReply("MaxRecvDataSegmentLength=512\0")
+    try await negotiationPhase { await transport.textPending }
+    try await transport.textReply(final: true)
+    try await negotiationPhase { await !session.textNegotiationInProgress }
+    let next = Task { try await session.execute(.testUnitReady(), lun: LogicalUnit(0)) }
+    try await negotiationPhase { await transport.writes.contains { $0.opcode == 1 } }
+    try await transport.commandReply()
+    _ = try await next.value
+    let commands = await transport.writes.filter { $0.opcode == 1 }
+    #expect(commands.map { $0.header.uint32(at: 24) } == [1])
+    #expect(await session.state == .ready)
     #expect(await session.closeGracefully())
 }
 

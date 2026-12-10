@@ -101,7 +101,28 @@ func determinedBooleanAnswersMayBeOmitted(mask: Int) throws {
 func otherNegotiationAnswersRemainRequired(key: String) throws {
     var (machine, entries) = try begin()
     entries.removeAll { $0.key == key }
-    #expect(throws: ProtocolError.self) { try machine.accept(response(0x87, 1, entries)) }
+    #expect(throws: ProtocolError.malformed("incomplete operational negotiation")) {
+        try machine.accept(response(0x87, 1, entries))
+    }
+    #expect(!machine.isComplete)
+}
+
+@Test(arguments: [262_144, 524_288, 1_048_576])
+func maxBurstLengthNegotiatesTheTargetSelection(_ selected: Int) throws {
+    var (machine, entries) = try begin()
+    #expect(entries.contains(.init("MaxBurstLength", "1048576")))
+    entries = replacing(entries, "MaxBurstLength", String(selected))
+    #expect(try machine.accept(response(0x87, 1, entries)) == nil)
+    #expect(machine.isComplete && machine.parameters.maximumBurstLength == selected)
+}
+
+@Test(arguments: ["511", "1048577", "2097152"])
+func outOfRangeMaxBurstLengthFailsLoginAsMalformed(_ value: String) throws {
+    var (machine, entries) = try begin()
+    entries = replacing(entries, "MaxBurstLength", value)
+    #expect(throws: ProtocolError.malformed("MaxBurstLength")) {
+        try machine.accept(response(0x87, 1, entries))
+    }
     #expect(!machine.isComplete)
 }
 
@@ -176,6 +197,7 @@ func rejectedProposalUsesAnAcceptableDefault(key: String) throws {
     #expect(try machine.accept(response(0x87, 1, entries)) == nil)
     if key == "HeaderDigest" { #expect(machine.parameters.digests.header == false) }
     if key == "DataDigest" { #expect(machine.parameters.digests.data == false) }
+    if key == "MaxBurstLength" { #expect(machine.parameters.maximumBurstLength == 262_144) }
 }
 
 @Test(arguments: ["ImmediateData", "DefaultTime2Retain"])
@@ -189,7 +211,7 @@ func rejectedProposalCannotEnableAnUnacceptableDefault(key: String) throws {
 
 @Test(arguments: [
     "HeaderDigest=Irrelevant", "HeaderDigest=NotUnderstood", "HeaderDigest=CRC32C,None",
-    "DefaultTime2Wait=1", "DefaultTime2Retain=20", "MaxConnections=2", "MaxBurstLength=262145",
+    "DefaultTime2Wait=1", "DefaultTime2Retain=20", "MaxConnections=2",
     "FirstBurstLength=65537", "InitialR2T=No", "ImmediateData=Yes",
     "DataPDUInOrder=No", "DataSequenceInOrder=No",
     "MaxRecvDataSegmentLength=0bAgA=",

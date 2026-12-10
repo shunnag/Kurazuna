@@ -22,22 +22,46 @@ actor ScriptedTransport: ByteTransport {
     private var waiter: CheckedContinuation<Void, Never>?
     private(set) var writes: [Data] = []
     private(set) var isClosed = false
+    /// The wire trace of the test case that made this transport, if it records one
+    /// (GoldenTrace.swift): a response is traced once the writes that release it were sent.
+    private let tap: WireTap?
+    private let script: Data
+    private let releases: [(offset: Int, writes: Int)]
+    private var traced: Int
 
     init(_ responses: [Data], gates: [(offset: Int, writes: Int)]? = nil) {
         self.responses = responses
         initiallyEmpty = responses.isEmpty
         var offset = 0
-        self.gates =
+        let gates =
             gates
             ?? responses.enumerated().map { index, response in
                 defer { offset += response.count }
                 return (offset, index + 1)
             }
+        self.gates = gates
+        let tap = WireTap.make()
+        let script = tap == nil ? Data() : responses.reduce(into: Data()) { $0.append($1) }
+        let released = gates.first { $0.writes > 0 }?.offset ?? script.count
+        self.tap = tap
+        self.script = script
+        releases = gates
+        traced = released
+        if released > 0 { tap?.target(script.prefix(released)) }
     }
     func send(_ data: Data) async throws {
         writes.append(data)
+        tap?.initiator(data)
+        traceReleasedResponses()
         waiter?.resume()
         waiter = nil
+    }
+    private func traceReleasedResponses() {
+        guard let tap else { return }
+        let released = releases.first { $0.writes > writes.count }?.offset ?? script.count
+        guard released > traced else { return }
+        tap.target(script[traced..<released])
+        traced = released
     }
     func receive(maximumLength: Int) async throws -> Data {
         while !isClosed, !initiallyEmpty {
@@ -61,6 +85,7 @@ actor ScriptedTransport: ByteTransport {
         return result
     }
     func close() async {
+        if !isClosed { tap?.mark("close") }
         isClosed = true
         waiter?.resume()
         waiter = nil
@@ -85,7 +110,10 @@ func fixture(
     return try PDU(header: header, data: data).encoded(digests: digests)
 }
 
-func loginFixtures(normal: Bool = false, digests: Bool = false) throws -> [Data] {
+func loginFixtures(
+    normal: Bool = false, digests: Bool = false, maximumBurstLength: Int = 262_144,
+    targetSegmentLength: Int = 8192
+) throws -> [Data] {
     var securityEntries: [TextParameters.Entry] = [.init("AuthMethod", "None")]
     if normal { securityEntries.append(.init("TargetPortalGroupTag", "1")) }
     let security = try fixture(
@@ -94,12 +122,12 @@ func loginFixtures(normal: Bool = false, digests: Bool = false) throws -> [Data]
     var entries: [TextParameters.Entry] = [
         .init("HeaderDigest", digests ? "CRC32C" : "None"),
         .init("DataDigest", digests ? "CRC32C" : "None"),
-        .init("MaxRecvDataSegmentLength", "8192"),
+        .init("MaxRecvDataSegmentLength", String(targetSegmentLength)),
     ]
     if normal {
         entries += [
             .init("MaxConnections", "1"), .init("InitialR2T", "Yes"),
-            .init("ImmediateData", "No"), .init("MaxBurstLength", "262144"),
+            .init("ImmediateData", "No"), .init("MaxBurstLength", String(maximumBurstLength)),
             .init("FirstBurstLength", "65536"), .init("MaxOutstandingR2T", "1"),
             .init("DataPDUInOrder", "Yes"), .init("DataSequenceInOrder", "Yes"),
             .init("ErrorRecoveryLevel", "0"), .init("DefaultTime2Wait", "2"),

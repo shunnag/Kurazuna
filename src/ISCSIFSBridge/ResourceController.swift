@@ -4,7 +4,7 @@ import ISCSICore
 import ISCSIPlatform
 import OSLog
 
-/// What becomes of a block-resource generation whose mount will not complete (REC022).
+/// What becomes of a block-resource generation whose mount will not complete.
 ///
 /// FSKit on macOS 27.3 keeps a loaded block resource, and the marker device it opened, in this
 /// extension instance for as long as the instance lives when the mount client exits between
@@ -39,7 +39,7 @@ struct BlockLoadAbandonment: Sendable {
     static let logger = Logger(subsystem: "dev.soba.iscsi", category: "FSKitLifecycle")
 }
 
-/// Process-wide facts that veto ending an extension instance for an abandoned load (REC022).
+/// Process-wide facts that veto ending an extension instance for an abandoned load.
 /// One controller serves one generation at a time, and production has one file system per
 /// process, but the instance is never ended on the evidence of one controller alone.
 final class ProcessMountRegistry: @unchecked Sendable {

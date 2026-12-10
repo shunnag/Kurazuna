@@ -1,0 +1,26 @@
+{
+  "arguments" : [
+
+  ],
+  "connections" : [
+    {
+      "connection" : 0,
+      "events" : [
+        "> Login I T csg=0 nsg=1 tsih=0 cid=0 itt=t0 cmdSN=+0 expStatSN=+0 dsl=109 keys=InitiatorName,SessionType,AuthMethod,TargetName",
+        "< Login-Response T csg=0 nsg=1 itt=t0 status=0x00/0x00 dsl=39 keys=AuthMethod,TargetPortalGroupTag",
+        "> Login I T csg=1 nsg=3 tsih=0 cid=0 itt=t0 cmdSN=+0 expStatSN=+1 dsl=299 keys=HeaderDigest,DataDigest,MaxRecvDataSegmentLength,MaxConnections,InitialR2T,ImmediateData,MaxBurstLength,FirstBurstLength,MaxOutstandingR2T,DataPDUInOrder,DataSequenceInOrder,ErrorRecoveryLevel,DefaultTime2Wait,DefaultTime2Retain",
+        "< Login-Response T csg=1 nsg=3 itt=t0 status=0x00/0x00 dsl=282 keys=HeaderDigest,DataDigest,MaxRecvDataSegmentLength,MaxConnections,InitialR2T,ImmediateData,MaxBurstLength,FirstBurstLength,MaxOutstandingR2T,DataPDUInOrder,DataSequenceInOrder,ErrorRecoveryLevel,DefaultTime2Wait,DefaultTime2Retain",
+        "> SCSI-Command F W attr=SIMPLE lun=0 itt=t1 edtl=512 cmdSN=+0 expStatSN=+2 cdb=2a000000000000000100000000000000 dsl=0",
+        "< SCSI-Response response=0x00 status=0x08 itt=t1 dsl=0",
+        "> SCSI-Command F W attr=SIMPLE lun=0 itt=t2 edtl=512 cmdSN=+1 expStatSN=+3 cdb=2a000000000000000100000000000000 dsl=0",
+        "< SCSI-Response response=0x00 status=0x08 itt=t2 dsl=0",
+        "> Logout I reason=0 cid=0 itt=t3 cmdSN=+2 expStatSN=+4",
+        "< Logout-Response response=0x00 itt=t3",
+        "# close"
+      ],
+      "target" : 0
+    }
+  ],
+  "format" : 1,
+  "test" : "RemoteDiskRetryTests/theRetryWindowBoundsTheTotalBackoff()"
+}

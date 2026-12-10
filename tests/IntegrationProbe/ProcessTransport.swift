@@ -38,12 +38,20 @@ final class ProcessTransport: ByteTransport, Sendable {
     func receive(maximumLength: Int) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
             readQueue.async { [output] in
-                do {
-                    guard let data = try output.read(upToCount: maximumLength), !data.isEmpty else {
-                        throw ProtocolError.connectionClosed
+                // A receive returns what has arrived, up to `maximumLength` (1 MiB in the
+                // full-feature phase). `FileHandle.read(upToCount:)` would wait for all of it.
+                var bytes = [UInt8](repeating: 0, count: maximumLength)
+                var count: Int
+                repeat {
+                    count = bytes.withUnsafeMutableBytes {
+                        Darwin.read(output.fileDescriptor, $0.baseAddress, maximumLength)
                     }
-                    continuation.resume(returning: data)
-                } catch { continuation.resume(throwing: error) }
+                } while count < 0 && errno == EINTR
+                guard count > 0 else {
+                    continuation.resume(throwing: ProtocolError.connectionClosed)
+                    return
+                }
+                continuation.resume(returning: Data(bytes[0..<count]))
             }
         }
     }

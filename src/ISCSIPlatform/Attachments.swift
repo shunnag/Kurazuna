@@ -1356,7 +1356,7 @@ public struct SystemAttachmentBackend: AttachmentBackend {
     }
 
     /// Tells a file system extension instance still loading this record's marker, or holding it
-    /// loaded but never mounted, to give it up (REC022): the instance treats the definite
+    /// loaded but never mounted, to give it up: the instance treats the definite
     /// absence of the mount resource it resolved as abandonment. Called only after the bridge
     /// directory is gone, so no mount of this record can complete. A failure is not an error
     /// here: the instance still gives the marker up at its own mount deadline, and the final
